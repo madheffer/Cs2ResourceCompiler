@@ -3,6 +3,17 @@
 The `Source2.Compiler` package. Versions are `0.1.<commit count of main>`; one entry per published
 version that changes something a host sees.
 
+## Unreleased (unmatched node model field names)
+
+### Fixed
+- A world node model field the material does not match keeps its CMesh stream's name (`LIGHTMAPUV0`) only when the
+  material has no signature (an unmounted material). With a signature, InputLayout_MatchSignature's second pass
+  (rc 181363de0) keeps an unmatched lightmap uv, per-vertex lighting, prop world origin, curvature, bent normal or
+  blend field and renames it through the semantic table (`TEXCOORD 3`, `COLOR 1`) with no shader semantic (ledger
+  368). Six models of s2c_prefabprobe4's lit build now equal Valve's.
+- A node model's draw flags are written in the writer's table order (CompressedNormalTangent, NotMatchedToMaterial,
+  BakedLightingFromVertexStream, BakedLightingFromLightMap).
+
 ## Unreleased (trusted KV3 read scope)
 
 ### Added
