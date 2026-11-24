@@ -98,14 +98,17 @@ public static class WorldNodeModelTrees
         foreach (var h in d.VertexBufferHandles)
             vbs.Add(Binding(h));
         o.Add("m_vertexBuffers", vbs);
+        // The draw's flag bits in the writer's table order (18175a140 walks 183018ab0: m_bUseShadowFastPath 2,
+        // m_bUseCompressedNormalTangent 1, m_bIsNotMatchedToMaterial 4, m_bHasBakedLightingFromVertexStream 8,
+        // m_bHasBakedLightingFromLightMap 0x10, then 0x20..0x200), each written when its bit is set.
         if (d.CompressedNormalTangent)
             o.Add("m_bUseCompressedNormalTangent", new KVObject(true));
-        if (d.BakedLightingFromLightMap)
-            o.Add("m_bHasBakedLightingFromLightMap", new KVObject(true));
-        if (d.BakedLightingFromVertexStream)
-            o.Add("m_bHasBakedLightingFromVertexStream", new KVObject(true));
         if (d.NotMatchedToMaterial)
             o.Add("m_bIsNotMatchedToMaterial", new KVObject(true));
+        if (d.BakedLightingFromVertexStream)
+            o.Add("m_bHasBakedLightingFromVertexStream", new KVObject(true));
+        if (d.BakedLightingFromLightMap)
+            o.Add("m_bHasBakedLightingFromLightMap", new KVObject(true));
         return o;
     }
 

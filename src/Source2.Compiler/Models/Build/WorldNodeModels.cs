@@ -718,7 +718,6 @@ public static class WorldNodeModels
         {
             if (s.Name.Equals("tangent", StringComparison.OrdinalIgnoreCase))
                 continue;
-            var (stream, index) = Key(s);
             var input = signature.FirstOrDefault(x => MaterialStreams.Inputs([x.Semantic]) is [var m] && Io.Tier0Strings.EqualsIgnoreCase(m.Name, s.Name) && m.Index == s.Index);
             // CMesh_BuildPackedInputLayout (181364720, flags 0 from ModelCompile_MeshInputLayouts' global
             // 18307e21e): with a signature, a field none of its elements takes is dropped unless
@@ -740,7 +739,11 @@ public static class WorldNodeModels
             var offset = offsets[buffer];
             var field = input != null
                 ? new WorldNodeModel.LayoutField(input.D3DSemanticName, input.D3DSemanticIndex, format, offset, Truncate(input.Semantic))
-                : new WorldNodeModel.LayoutField(stream, index, format, offset, "");
+                // CMesh_BuildPackedInputLayout (181364720) names every field after its CMesh stream (V_strncpy of the
+                // name, the index from the stream's +0x10) before InputLayout_MatchSignature renames the matched ones,
+                // so a field the material has no input for keeps the stream's own name: MEASURED, s2c_prefabprobe4's lit
+                // vism0_mt_* overlay objects carry LightmapUV / 0 there, not texcoord 3.
+                : new WorldNodeModel.LayoutField(s.Name, s.Index, format, offset, "");
             slots.Add(new Slot(field, buffer, $"{s.Name}:{s.Index}", s.Count));
             offsets[buffer] += FormatSize(format);
         }
