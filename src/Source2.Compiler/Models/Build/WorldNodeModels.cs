@@ -739,13 +739,15 @@ public static class WorldNodeModels
             var offset = offsets[buffer];
             var field = input != null
                 ? new WorldNodeModel.LayoutField(input.D3DSemanticName, input.D3DSemanticIndex, format, offset, Truncate(input.Semantic))
-                // A render object's layout (CMesh_BuildPackedInputLayout, 181364720) names every field after its CMesh
-                // stream (V_strncpy of the name, the index from the stream's +0x10) before InputLayout_MatchSignature
-                // renames the matched ones, so a field its material has no input for keeps the stream's own name; an
-                // aggregate's DME streams go through the semantic table (180174d50: LightmapUV is texcoord 3).
-                // MEASURED on s2c_prefabprobe4's lit build: the vism0_mt_* overlay objects carry LightmapUV / 0 there,
-                // the agg_merge models texcoord 3.
-                : aggregate ? new WorldNodeModel.LayoutField(Key(s).Name, Key(s).Index, format, offset, "")
+                // CMesh_BuildPackedInputLayout (181364720) names every field after its CMesh stream (V_strncpy of the
+                // name, the index from the stream's +0x10). With a signature, InputLayout_MatchSignature's second pass
+                // (181363de0, 1813641c0..181364330) renames a field it keeps (PerVertexLighting, LightmapUV, ...)
+                // through the semantic table 183014ae0 (LightmapUV is texcoord 3, PerVertexLighting color 1), with no
+                // shader semantic. With none (a material that has no input signature) it never runs, so every field
+                // keeps its stream's name: MEASURED on s2c_prefabprobe4's lit build, the six draws Valve marks
+                // m_bIsNotMatchedToMaterial (vism0_mt_* and nv_mesh_base: sorrento_hd/muesli_logo, decals/helipad...)
+                // carry LIGHTMAPUV0, and all 445 lightmap fields of draws with a signature TEXCOORD3.
+                : signature.Count > 0 ? new WorldNodeModel.LayoutField(Key(s).Name, Key(s).Index, format, offset, "")
                 : new WorldNodeModel.LayoutField(s.Name, s.Index, format, offset, "");
             slots.Add(new Slot(field, buffer, $"{s.Name}:{s.Index}", s.Count));
             offsets[buffer] += FormatSize(format);
