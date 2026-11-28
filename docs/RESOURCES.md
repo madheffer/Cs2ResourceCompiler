@@ -84,6 +84,33 @@ Notes:
 
 ## Sprite sheets (`.mks`, the SHEET block)
 
+> **A material's `.mks` is Valve's (2026-11-27, map ledger 419); `s2c sheet` is not yet.** A `.mks` named as a
+> material texture compiles through `RcSheet` (src/Source2.Compiler/Texture/Rc/RcSheet.cs) inside the ordinary child
+> texture compile, byte for byte with Valve's RC on cx_sheet, cx_sheet2 and cx_sheet3 (fixtures in
+> RcReference/materials, both MaterialCompilerTests theories). The standalone `s2c sheet` command still builds the
+> VRF-derived layout described under the format below (`MksSource`, RGBA8888, NO_LOD, one mip) and differs from Valve.
+> The port, from the decompile (rc 0923):
+>
+> - `TextureSheet_ParseMks` 181e9f5e0: lines split on spaces; `loop` / `clamp`, `packmode rgba|flat`,
+>   `sequence` / `sequence-rgba <n>` (numbers in order), `frame <image> <time>`; the sequence name is `"%d"` of its
+>   number. Everything else is refused by RcSheet (see below).
+> - `Texture_GenerateSheetData` 1801335f0: the frame images as FloatBitMap's linear load gives them (v * (1/255f) for a
+>   width that is a multiple of 4, else v / 255f), then the best packing 181e8f210 (width from 4096 down to 64, least
+>   power-of-two area, ties the squarer, shrunk to the smallest halving that fits) and the pack 181e906d0 / 181e908d0 /
+>   181e8f880: each size rounded up to the pad 4 << 2 (16, set by the parser), a shelf packer, the used extents rounded
+>   to powers of two, padding repeating the last row and column (the copy 181e8f620).
+> - The atlas is the child's input image: SrgbToLinear on red, green and blue (180c3bc80, not an image load's gamma
+>   table), the child's format (DXT1 here), and 181e8f590 raises the minimum mip size to max(4, min(W, H) >> 2) so no
+>   stored level has a side under it; the reflectivity still comes from the whole chain.
+> - The SHEET extra block (type 2) follows the fallback bits; writer 181e91330: offset 8 (0 with no sequences) and the
+>   count, 32-byte headers (running index, clamp = no loop, frames, total time with a clamped sequence's last frame of
+>   several at time 0, name), per frame its time and image, UVs `(pos + 0.5) / size` to `(pos + size - 1 + 0.5) / size`.
+> - RED2 (child and material): the frame images as input dependencies (no `.txt`) and the special dependency
+>   "Texture Compiler Version GenerateSheetData" 5.
+> - Refused (not measured): transparent edges (crop margins 181e988c0, overlaps 181e98630, bleed 181e99570), images
+>   without an alpha channel, packmode rgb+a (181e90ad0), sequence-rgb / -a, alphacrop / noalphacrop, hcrop / vcrop,
+>   clamp-extendlastframe, layout_owner, ga_frame, several images or swizzles in one frame, a sheet beside other inputs.
+
 The animation lives in the texture: a `.vpcf` picks a sequence and a rate,
 and SHEET holds the frames and UVs. SHEET version 8, with every offset
 relative to its own field:
@@ -98,8 +125,9 @@ per sequence: name (padded to 4), frames (f32 displayTime, u32 imageOffset, imag
 - `totalTime` is the SUM of the display times, not a rate.
 - UVs address texel centres: `(x + 0.5) / width` to
   `(x + w - 0.5) / width`.
-- A sheet declares `GenerateSheetData` fp 5 and ships `NO_LOD` with one mip.
-- The `.mks` grammar follows VRF's emitter:
+- `s2c sheet` declares `GenerateSheetData` fp 5 and ships `NO_LOD` with one mip (Valve's material path does
+  neither: see the note above).
+- The `s2c sheet` `.mks` grammar follows VRF's emitter:
   - `packmode`;
   - `sequence`, `sequence-rgb` and `sequence-a`;
   - `LOOP`;

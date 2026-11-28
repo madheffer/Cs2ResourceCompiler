@@ -44,7 +44,38 @@ public static class WorldNodeModels
     /// and the rest buffer 1.
     /// </summary>
     public sealed record MaterialFacts(IReadOnlyList<Source2ContainerAuthor.MaterialAuthoring.InputSignatureElement> Signature,
-                                       IReadOnlyList<Source2ContainerAuthor.MaterialAuthoring.InputSignatureElement> Depth);
+                                       IReadOnlyList<Source2ContainerAuthor.MaterialAuthoring.InputSignatureElement> Depth)
+    {
+        /// <summary>The material's culling bounds terms (<see cref="CullingBounds"/>).</summary>
+        public CullingBounds Culling { get; init; } = CullingBounds.None;
+    }
+
+    /// <summary>
+    /// What CMeshletBuilder_DrawBounds (rc 0923 1803018a0, from CResourceCompilerMesh::AddDrawDescriptors for every
+    /// draw) reads of the material: OcclusionCullingBoundsScale and OcclusionCullingBoundsExpand, each a vector
+    /// attribute or else a float one on all three axes (CMeshletBuilder_Init 180301650: scale 1, expand 0 without).
+    /// The draw's box (CMesh_Bounds at builder +0x104) grows on each side by max(scale - 1, 0) times its extent plus
+    /// expand, per axis; that box is the draw's m_drawBounds (generate_draw_bounds) and the one its meshlet boxes pack
+    /// against (generate_meshlets), each meshlet's own box grown the same way first (CMeshletBuilder_AddMeshlet
+    /// 180304180). CS2's csgo_complex declares the scale as F_OCCLUSION_CULLING_BOUNDS_SCALE ?
+    /// g_flOcclusionCullingBoundsScale : F_DEPTH_BIAS ? 1.3 : 1, csgo_environment(_blend) F_OCCLUSION_CULLING_BOUNDS_SCALE
+    /// ? the parameter : 1, csgo_vertexlitgeneric F_DEPTH_BIAS ? 1.3 : 1 (ledger 409).
+    /// </summary>
+    public sealed record CullingBounds(Vector3 Scale, Vector3 Expand)
+    {
+        /// <summary>No terms: the box as it is.</summary>
+        public static readonly CullingBounds None = new(Vector3.One, Vector3.Zero);
+
+        /// <summary>1803018a0's tail: the three pads from the incoming box, then min - pad and max + pad.</summary>
+        public (Vector3 Min, Vector3 Max) Apply(Vector3 min, Vector3 max)
+        {
+            static float Grow(float s) => 0f <= s - 1f ? s - 1f : 0f;
+            var x = (Grow(Scale.X) * (max.X - min.X)) + Expand.X;
+            var y = (Grow(Scale.Y) * (max.Y - min.Y)) + Expand.Y;
+            var z = (Grow(Scale.Z) * (max.Z - min.Z)) + Expand.Z;
+            return (new Vector3(min.X - x, min.Y - y, min.Z - z), new Vector3(max.X + x, max.Y + y, max.Z + z));
+        }
+    }
 
     /// <summary>A built model: its description, buffer blocks in block order, referenced materials, and each draw's first mesh.</summary>
     public sealed record Built(WorldNodeModel Model, List<(string Type, byte[] Bytes)> Buffers, List<string> References,
@@ -106,6 +137,24 @@ public static class WorldNodeModels
     {
         // A world node's meshes reach the model compile through WRB_MeshesToModelDoc's round trip (DmeCopy);
         // a brush entity's do not: atixref's 144 entity models are Valve's without it, 15 of them differ with it.
+        // AddDrawDescriptors (1802ed7f0) splits the depth stream only with gameinfo MeshCompiler/SplitDepthStream
+        // (GetGameInfoBool, default false); off is not ported.
+        if (mapMesh && !Compiling.GameInfo.Bool("ResourceCompiler/MeshCompiler/SplitDepthStream", false))
+            throw new NotSupportedException("gameinfo MeshCompiler/SplitDepthStream off (1802ed7f0 keeps one stream) is not ported");
+        // ModelCompile_BuildDrawSets (1802f69f0) registers each draw's shader input signature as a RED2 special
+        // dependency ("Mesh Compiler Shader Input Signature", insg_hash) only with gameinfo
+        // MeshCompiler/RegisterInputSignatureSpecialDependency (GetGameInfoBool, default false; CS2 has none): not ported.
+        if (Compiling.GameInfo.Bool("ResourceCompiler/MeshCompiler/RegisterInputSignatureSpecialDependency", false))
+            throw new NotSupportedException("gameinfo MeshCompiler/RegisterInputSignatureSpecialDependency (1802f69f0's insg_hash dependencies) is not ported");
+        // ModelCompile_BuildDrawSets' check (1802fb130): with gameinfo SceneSystem/ComputeShaderSkinning (GetGameInfoBool,
+        // default false; CS2 1), unless RenderSystem/VulkanOnly and VulkanRequireDescriptorIndexing are both on, a model
+        // of more than 0x80000 vertices whose draw meshes are skinned (a blendindices stream, 1812e1360) fails the
+        // compile: "Mesh is too large and uses GPU Animated Vertex Cache". So does ours.
+        if (Compiling.GameInfo.Bool("SceneSystem/ComputeShaderSkinning", false)
+            && !(Compiling.GameInfo.Bool("RenderSystem/VulkanOnly", false) && Compiling.GameInfo.Bool("RenderSystem/VulkanRequireDescriptorIndexing", false))
+            && meshes.Sum(e => e.Stride > 0 ? e.Vertices.Length / e.Stride : 0) > 0x80000
+            && meshes.Any(e => e.Facts.Streams.Any(st => st.Name.Equals("blendindices", StringComparison.OrdinalIgnoreCase))))
+            throw new InvalidOperationException($"{name}: Mesh is too large and uses GPU Animated Vertex Cache (more than 0x80000 skinned vertices, 1802fb130)");
         WorldNodeEntry Copy(WorldNodeEntry e) => mapMesh ? DmeCopy(e) : e;
         var groups = aggregate ? FragmentOrder(meshes).Select(e => new List<WorldNodeEntry> { ModelTangents(Copy(e), preserveTangents) }).ToList()
                                : ByMaterial([.. meshes.Select(e => ModelTangents(Copy(e), preserveTangents))]);
@@ -130,8 +179,57 @@ public static class WorldNodeModels
                                     first.Stride, first.Facts.Streams, first.Facts));
         }
 
-        var built = Assemble(name, draws, aggregate, d => layout ?? material(d.Material), mapMesh, null, Warnings(draws, material));
-        return built with { DrawSources = [.. built.Order.Select(i => groups[i][0])] };
+        // A given layout replaces the signature only: the culling terms stay the draw's own material's.
+        var built = Assemble(name, draws, aggregate, d => layout is { } l ? l with { Culling = material(d.Material).Culling } : material(d.Material),
+                             mapMesh, null, Warnings(draws, material));
+        // An aggregate's fragments carry no switch distances (its LODs are the node's m_lodSetups); a brush
+        // entity's model does not go through WRB_MeshesToModelDoc.
+        var lods = !aggregate && mapMesh && meshes.Count > 0 ? LodGroupsOf(name, meshes) : null;
+        return built with { Model = built.Model with { Lods = lods }, DrawSources = [.. built.Order.Select(i => groups[i][0])] };
+    }
+
+    /// <summary>
+    /// The LOD groups of a render object's model. WRB_MeshesToModelDoc (rc 0923 1801fee20) gathers the
+    /// (CMesh, int) pairs into mesh sets ("meshSet_%i") keyed by the CMesh's LOD mask (+0x58), read only when the
+    /// first CMesh's switch distance count (+0x40) is one or more, else 0, and the pair's int, which
+    /// CompileInstanced (18026ed20, from 18026f2bd) sets from the entry's attributes (+0x1b0 bit 37: 1, else bit 38:
+    /// 2, else 0; the other object makers, 18026c498 and 18026e9c0, test the same bits, not read). It makes one LOD group node per switch distance of the first CMesh, the node's
+    /// threshold that distance (181448d40), and adds to group i every mesh set whose mask has bit i. The ModelDoc
+    /// compile (18032cbe0) then gives each mesh the groups it is in as its m_refLODGroupMasks entry, forces group
+    /// 0's threshold to 0, raises a threshold below the one before it to it, writes the thresholds as
+    /// m_lodGroupSwitchDistances and model_lod%d_switch_threshold (groups 1 on) and their count as
+    /// model_lod_count (+0x44c).
+    /// Refused here (each is a compile warning or a ModelDoc layout not ported): more than one mesh set, a set
+    /// whose int is not 0 (a child node with +0xdc = the int, 1814e38a0), one LOD group ("Only a single LOD
+    /// group specified, ignoring"), more than eight ("Too Many LOD Groups"), a mesh in none of the groups
+    /// ("never be visible"), thresholds out of order or equal ("must be increasing").
+    /// </summary>
+    internal static WorldNodeModel.LodGroups? LodGroupsOf(string name, IReadOnlyList<WorldNodeEntry> meshes)
+    {
+        static int PairInt(ulong attributes) => (attributes & 0x2000000000) != 0 ? 1 : (attributes & 0x4000000000) != 0 ? 2 : 0;
+        var distances = meshes[0].Facts.MeshFloats;
+        var lodded = distances.Count >= 1;
+        var sets = meshes.Select(m => (Mask: lodded ? m.Facts.Mesh58 : (byte)0, Int: PairInt(m.Facts.Attributes))).Distinct().ToList();
+        if (sets.Count > 1)
+            throw new NotSupportedException($"{name}: meshes in {sets.Count} mesh sets (LOD masks or attribute bits 37/38 differ; WRB_MeshesToModelDoc 1801fee20) are not ported");
+        if (sets[0].Int != 0)
+            throw new NotSupportedException($"{name}: a mesh set with attribute bit {(sets[0].Int == 1 ? 37 : 38)} (WRB_MeshesToModelDoc's node +0xdc) is not ported");
+        if (!lodded)
+            return null;
+        var count = distances.Count;
+        if (count == 1 || count > 8)
+            throw new NotSupportedException($"{name}: {count} LOD groups (a ModelDoc compile warning, 18032cbe0) are not ported");
+        var mask = (byte)(sets[0].Mask & ((1 << count) - 1));
+        if (mask == 0)
+            throw new NotSupportedException($"{name}: a mesh in none of its {count} LOD groups (a ModelDoc compile warning, 18032cbe0) is not ported");
+        var thresholds = new float[count];
+        for (var i = 1; i < count; i++)
+        {
+            if (!(distances[i] > thresholds[i - 1]))
+                throw new NotSupportedException($"{name}: LOD switch distances not increasing (a ModelDoc compile warning, 18032cbe0) are not ported");
+            thresholds[i] = distances[i];
+        }
+        return new WorldNodeModel.LodGroups(mask, thresholds);
     }
 
     /// <summary>One draw of a static prop aggregate: its material, its geometry as built, the floats a vertex, its streams and its material's attribute bits.</summary>
@@ -162,9 +260,11 @@ public static class WorldNodeModels
         return Assemble(name, draws, true, d => material(d.Material), true, index => Format(texcoordFormats[index]), Warnings(draws, material));
     }
 
-    // A draw whose material the game lacks is a compile warning (cardtest's teleport02 models: 1).
+    // A draw whose material the game lacks is a compile warning (cardtest's teleport02 models: 1). RED2's
+    // compile_warnings is whether the compile warned at all (CModelDocCompileInstance_CompilePhysics 18032e3e0:
+    // vf 8 != 0), 1 however many materials are missing.
     private static int Warnings(List<DrawInput> draws, Func<string, MaterialFacts> material)
-        => draws.Select(d => d.Material).Distinct(StringComparer.OrdinalIgnoreCase).Count(m => material(m).Signature.Count == 0);
+        => draws.Any(d => material(d.Material).Signature.Count == 0) ? 1 : 0;
 
     // factsOf: each draw's own material (ModelCompile_MeshInputLayouts 1802f5680 lays out every mesh
     // with its material's signature and depth list: atixref's glass beside window wood keeps one buffer).
@@ -240,6 +340,8 @@ public static class WorldNodeModels
                 foreach (var i in g.Indices)
                     (dmin, dmax) = (Vector3.Min(dmin, positions[i]), Vector3.Max(dmax, positions[i]));
                 (min, max) = (Vector3.Min(min, dmin), Vector3.Max(max, dmax));
+                // The draw's box as CMeshletBuilder_DrawBounds leaves it (the model's own box keeps the plain one).
+                (dmin, dmax) = factsOf(d).Culling.Apply(dmin, dmax);
                 drawBounds[d] = (dmin, dmax);
                 var startIndex = ib.Count;
                 var firstMeshlet = meshlets.Count;
@@ -250,6 +352,8 @@ public static class WorldNodeModels
                         var (mmin, mmax) = (new Vector3(float.MaxValue), new Vector3(float.MinValue));
                         foreach (var i in idx)
                             (mmin, mmax) = (Vector3.Min(mmin, positions[i]), Vector3.Max(mmax, positions[i]));
+                        // CMeshletBuilder_AddMeshlet (180304180) grows the meshlet's box by the same terms before packing.
+                        (mmin, mmax) = factsOf(d).Culling.Apply(mmin, mmax);
                         var (pmin, pmax) = MeshletBounds.Pack(dmin, dmax, mmin, mmax);
                         var c = (d.Facts.Attributes & 0x100000000) != 0 ? MeshletBounds.Cone(positions, idx) : (0, 0, 0, 0);
                         // The count leaves out the padding triangle (last, last, last).
@@ -299,9 +403,16 @@ public static class WorldNodeModels
             }
             // The index buffer (1802ed800): 4-byte elements once any index passes 0xffff, and the codec's
             // output (m_bMeshoptCompressed) kept only when smaller than the raw indices.
+            // Each codec only with its gameinfo switch: KeyValues GetInt ResourceCompiler/MeshCompiler/EncodeIndexBuffer
+            // (1802ec940) and EncodeVertexBuffer (1802ec350), default 0; the vertex codec's EncodeVertexBufferVersion
+            // (GetGameInfoInt default 0) and EncodeVertexBufferLevel (default 3).
             var elementSize = ib.Any(i => i > 0xffff) ? 4 : 2;
-            var ibBytes = MeshoptEncoder.EncodeIndexBuffer(ib.ToArray());
-            var ibMeshopt = ibBytes.Length < ib.Count * elementSize;
+            var encodeIndices = Compiling.GameInfo.Int("ResourceCompiler/MeshCompiler/EncodeIndexBuffer", 0) != 0;
+            var encodeVertices = Compiling.GameInfo.Int("ResourceCompiler/MeshCompiler/EncodeVertexBuffer", 0) != 0;
+            var vertexVersion = Compiling.GameInfo.Int("ResourceCompiler/MeshCompiler/EncodeVertexBufferVersion", 0);
+            var vertexLevel = Compiling.GameInfo.Int("ResourceCompiler/MeshCompiler/EncodeVertexBufferLevel", 3);
+            var ibBytes = encodeIndices ? MeshoptEncoder.EncodeIndexBuffer(ib.ToArray()) : [];
+            var ibMeshopt = encodeIndices && ibBytes.Length < ib.Count * elementSize;
             if (!ibMeshopt)
                 ibBytes = elementSize == 2 ? [.. ib.SelectMany(i => BitConverter.GetBytes((ushort)i))] : [.. ib.SelectMany(i => BitConverter.GetBytes(i))];
             for (var b = 0; b < bufferCount; b++)
@@ -309,8 +420,8 @@ public static class WorldNodeModels
                 // The vertex buffer (1802ed210) likewise: encoded when there are vertices, and the encoding kept
                 // only when smaller than count x stride (cobblestone_ground_large_1's 1256-byte normal buffer
                 // encodes to 1256 and is stored raw).
-                var vbBytes = totalVertices > 0 ? MeshoptEncoder.EncodeVertexBuffer(vbs[b], totalVertices, strides[b]) : [];
-                var vbMeshopt = vbBytes.Length < totalVertices * strides[b];
+                var vbBytes = encodeVertices && totalVertices > 0 ? MeshoptEncoder.EncodeVertexBuffer(vbs[b], totalVertices, strides[b], vertexLevel, vertexVersion) : [];
+                var vbMeshopt = encodeVertices && vbBytes.Length > 0 && vbBytes.Length < totalVertices * strides[b];
                 vertexBuffers.Add(new WorldNodeModel.VertexBuffer(totalVertices, strides[b], vbMeshopt, [.. slots.Where(l => l.Buffer == b).Select(l => l.Field)]));
                 buffers.Add(("MVTX", vbMeshopt ? vbBytes : vbs[b]));
                 raw.Add(vbs[b]);
@@ -329,8 +440,8 @@ public static class WorldNodeModels
                         Pack(tb.AsSpan((at + v) * stride, stride), d.Geometry.Vertices.AsSpan(v * d.Stride, d.Stride), offsets, toolSlots);
                     at += d.Geometry.VertexCount;
                 }
-                var tbBytes = totalVertices > 0 ? MeshoptEncoder.EncodeVertexBuffer(tb, totalVertices, stride) : [];
-                var tbMeshopt = tbBytes.Length < totalVertices * stride;
+                var tbBytes = encodeVertices && totalVertices > 0 ? MeshoptEncoder.EncodeVertexBuffer(tb, totalVertices, stride, vertexLevel, vertexVersion) : [];
+                var tbMeshopt = encodeVertices && tbBytes.Length > 0 && tbBytes.Length < totalVertices * stride;
                 // The tools buffer is written with WriteVertexBuffer's Zstd byte set (rc 0923 1802ef89b: layout 3, byte 1;
                 // 1802ec350): the meshopt bytes, when they were kept, go through ZSTD_compress at ZSTD_maxCLevel and the
                 // result is kept when smaller (Mako's cable: 24 bytes, m_bCompressedZSTD).
@@ -382,10 +493,19 @@ public static class WorldNodeModels
     // count descending, then memcmp of the vertices.
     private static List<WorldNodeEntry> FragmentOrder(IReadOnlyList<WorldNodeEntry> meshes)
     {
-        var welded = meshes.Select(e =>
+        // A welded fragment of 0xffe0 vertices or more is cut (AggregateSplit, ledger 404): each piece the entry
+        // with its mesh replaced, in piece order where the fragment stood (a map mesh entry is its own group).
+        var welded = meshes.SelectMany(e =>
         {
             var (v, i) = Physics.MeshWeld.Weld(e.Vertices, e.Stride, e.Indices, WeldStreams(e.Facts.Streams), 0f, true);
-            return ModelTangents(e with { Vertices = v, Indices = i });
+            var w = ModelTangents(e with { Vertices = v, Indices = i });
+            if (!AggregateSplit.Cuts(w.Vertices.Length / w.Stride))
+                return (IEnumerable<WorldNodeEntry>)[w];
+            return AggregateSplit.Pieces(w.Vertices, w.Stride, w.Indices).Select(piece =>
+            {
+                var (pv, pi) = AggregateSplit.Subset(w.Vertices, w.Stride, AggregateSplit.Corners(w.Indices, piece));
+                return w with { Vertices = pv, Indices = pi };
+            });
         }).ToArray();
         MsvcSort.Sort(welded, (a, b) =>
         {
@@ -502,6 +622,10 @@ public static class WorldNodeModels
         else
             vertices.AddRange(e.Vertices);
         Vector3 V3(int v, int at) => new(vertices[(v * stride) + at], vertices[(v * stride) + at + 1], vertices[(v * stride) + at + 2]);
+        // 1812db920 takes this generator with gameinfo MeshCompiler/UseMikkTSpace (KeyValues GetInt, default 0); the
+        // other path (181257170) is not ported.
+        if (Compiling.GameInfo.Int("ResourceCompiler/MeshCompiler/UseMikkTSpace", 0) == 0)
+            throw new NotSupportedException("gameinfo MeshCompiler/UseMikkTSpace 0 (CMesh_ComputeTangents' per-axis path) is not ported");
         var corners = MeshTangents.Corners([.. Enumerable.Range(0, count).Select(v => V3(v, position))], [.. Enumerable.Range(0, count).Select(v => V3(v, normal))],
                                            [.. Enumerable.Range(0, count).Select(v => new Vector2(vertices[(v * stride) + tex], vertices[(v * stride) + tex + 1]))], e.Indices);
         var indices = (int[])e.Indices.Clone();
@@ -531,7 +655,7 @@ public static class WorldNodeModels
     // The model compiler's mesh merge (180344ae0, from ModelCompile_WeldMeshes 18033f200): each mesh i
     // not yet taken (i up to the next to last) gathers the later untaken meshes j with its material
     // (V_stricmp), +0x184, tint (both unset, or both set and equal) and stream layout (name, semantic,
-    // index, offset, count, +0x1c, +0x1d). A group of two or more is CMesh_Concatenate'd in that order
+    // index, offset, count, +0x1c, +0x1d). A group of two or more is CMesh_Concatenate'd (1812dd570, Append below) in that order
     // into a new mesh appended to the list, and its members leave it; a mesh no group took keeps its
     // place. So the draws are the unmerged meshes in order, then the merged groups in first-use order
     // (atixref's blocklight shadow objects: a lone toolsblocklight or VertexPaintTintColor mesh first).
@@ -666,7 +790,9 @@ public static class WorldNodeModels
     // HalfEdge_WriteDmeMesh (180d4f480) writes the vertex fields (+0x38), then the face-vertex fields (+0xb0),
     // each pass as 180d4cfe0 (type 12 only), 180d4cc00 (float), 180d4cdf0 (Vector2), 180d4cfe0 (other Vector3),
     // 180d4d1d0 (Vector4), 180d4ca10 (int), 180d4d3c0 (color); a group keeps its fields in the order
-    // 1813319d0 added them, the mesh's. 180d463b0 lists the DmeMesh's fields in that order and
+    // 1813319d0 added them, the mesh's (its per-type adders, called for each stream in this order: 181323b30,
+    // 181324440, 181324da0, 1813256b0, 181325ff0, 181326920, 181327b30, 181327220; ledger 411). 180d463b0 lists the
+    // DmeMesh's fields in that order and
     // DmeMeshToCMesh's stream layout (180d473d0) follows it.
     private static readonly int[] DmeGroupOrder = [3, 9, 10, 11, 2, 8];
 
@@ -735,6 +861,12 @@ public static class WorldNodeModels
                 "lightmapuv" => R16G16Unorm,
                 _ => TableFormat(s.Name, s.Index, s.Count) is var f and not 0 ? f : R8G8B8A8Unorm,
             };
+            // WRB_CompressTexcoordsToSnorm (1802f6840) tests a 2-float texcoord with 1802fc990 and a 4-float one with
+            // 1802fcb30 (all four components), and only when the stream's table format has two components; a texcoord
+            // set past 1 takes the table's own format (181364720: set 2 R32_FLOAT, 3 R16G16_UNORM, 4 R16G16B16A16_FLOAT).
+            // TexcoordFormat covers sets 0 and 1 of two floats; anything else is refused (ledger 411).
+            if (s.Name.Equals("texcoord", StringComparison.OrdinalIgnoreCase) && texcoordFormat == null && (s.Count != 2 || s.Index > 1))
+                throw new NotSupportedException($"a node model texcoord stream of set {s.Index} with {s.Count} floats (its table format and 1802fcb30) is not ported");
             var buffer = splits && !Reads(facts.Depth, s) ? 1 : 0;
             var offset = offsets[buffer];
             var field = input != null
@@ -842,6 +974,55 @@ public static class WorldNodeModels
             "R16G16_SNORM" => R16G16Snorm,
             _ => R16G16Float,
         };
+    }
+
+    /// <summary>A packed extra vertex stream buffer: its layout fields, bytes per vertex and data.</summary>
+    public sealed record ExtraStream(IReadOnlyList<WorldNodeModel.LayoutField> Fields, int Stride, int VertexCount, byte[] Data);
+
+    /// <summary>
+    /// A painted prop_static's extra vertex stream buffer (ledger 406), as CWorldRendererBuilderNode::CompileNode builds
+    /// it ("Building vertex override streams", rc 0923 at 180277ab0 + its line 1680..): the record's float4 CMesh
+    /// (1802b7ba0: one 4-float stream per painted stream, in the record's order, stream index 0) laid out against its
+    /// draw's material by Material_InputLayout (1812e03a0) and CMesh_BuildInputLayout (181365710, a call of
+    /// CMesh_BuildPackedInputLayout 181364720): the streams in the CMesh's order (no DmeMesh round trip here), a
+    /// stream the signature does not read dropped, the format from the stream table, then packed as a draw's vertices
+    /// (181365ce0, <see cref="Pack"/>). A name whose format comes from anything but the stream table (texcoord,
+    /// position, normal, ...) or carries an index suffix is refused: not measured.
+    /// </summary>
+    public static ExtraStream ExtraVertexStream(IReadOnlyList<(string Name, float[] Values)> streams, int vertexCount, MaterialFacts facts)
+    {
+        var stride = streams.Count * 4;
+        var vertices = new float[vertexCount * stride];
+        var offsets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < streams.Count; i++)
+        {
+            var (name, values) = streams[i];
+            if (name.Contains('$') || name.ToLowerInvariant() is "texcoord" or "position" or "normal" or "tangent" or "pervertexlighting" or "lightmapuv"
+                    or "vertexgenericintegerdata" or "blendindices" or "blendweight" or "blendweights")
+                throw new NotSupportedException($"an extra vertex stream named {name} (its packed format is not measured)");
+            offsets[$"{name}:0"] = i * 4;
+            for (var v = 0; v < vertexCount; v++)
+                Array.Copy(values, v * 4, vertices, (v * stride) + (i * 4), 4);
+        }
+        var signature = facts.Signature;
+        var slots = new List<Slot>();
+        var offset = 0;
+        foreach (var (name, _) in streams)
+        {
+            var input = signature.FirstOrDefault(x => MaterialStreams.Inputs([x.Semantic]) is [var m] && Io.Tier0Strings.EqualsIgnoreCase(m.Name, name) && m.Index == 0);
+            if (input == null && signature.Count > 0 && !KeptUnmatched.Contains(name))
+                continue;
+            var format = TableFormat(name, 0, 4) is var f and not 0 ? f : R8G8B8A8Unorm;
+            var field = input != null
+                ? new WorldNodeModel.LayoutField(input.D3DSemanticName, input.D3DSemanticIndex, format, offset, Truncate(input.Semantic))
+                : new WorldNodeModel.LayoutField(name, 0, format, offset, "");
+            slots.Add(new Slot(field, 0, $"{name}:0", 4));
+            offset += FormatSize(format);
+        }
+        var data = new byte[vertexCount * offset];
+        for (var v = 0; v < vertexCount; v++)
+            Pack(data.AsSpan(v * offset, offset), vertices.AsSpan(v * stride, stride), offsets, slots);
+        return new ExtraStream([.. slots.Select(s => s.Field)], offset, vertexCount, data);
     }
 
     private static int FormatSize(uint format) => format switch

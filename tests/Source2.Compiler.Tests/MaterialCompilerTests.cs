@@ -63,6 +63,20 @@ public class MaterialCompilerTests
     // attributes table and the legacy_import block; values typed as tier0 types them.
     [InlineData("s1i_lmg")]
     [InlineData("s1i_attrs")]
+    // [r g b a] constant inputs (CreateFramesFromColor 180139e90; RC 11-26): sRGB and linear, the /255 integer
+    // form, constant-only children named after the material, a constant beside an image, a constant-only material.
+    [InlineData("cx_const_metal")]
+    [InlineData("cx_const_color")]
+    [InlineData("cx_const_int")]
+    [InlineData("cx_const_unlit")]
+    [InlineData("cx_const_trans")]
+    // csgo_water: RepresentativeTexture bound to the normal map (18010c660), a float attribute literal of 4 floats.
+    [InlineData("cx_water")]
+    // .mks sprite sheets (RcSheet, map ledger 418; RC 11-27): two sequences, loop and clamp; frames off the 16-pixel
+    // pad packed in two rows with three levels of 128x64; flat mid-tone colours (the sheet frame's SrgbToLinear).
+    [InlineData("cx_sheet")]
+    [InlineData("cx_sheet2")]
+    [InlineData("cx_sheet3")]
     public void Vmat_CompilesToResourceCompilersBytes(string name)
     {
         if (Compile(name) is not { } result) { CS2Fixtures.Skip("shaders_pc_dir.vpk"); return; }
@@ -97,6 +111,20 @@ public class MaterialCompilerTests
     // attributes table and the legacy_import block; values typed as tier0 types them.
     [InlineData("s1i_lmg")]
     [InlineData("s1i_attrs")]
+    // [r g b a] constant inputs (CreateFramesFromColor 180139e90; RC 11-26): sRGB and linear, the /255 integer
+    // form, constant-only children named after the material, a constant beside an image, a constant-only material.
+    [InlineData("cx_const_metal")]
+    [InlineData("cx_const_color")]
+    [InlineData("cx_const_int")]
+    [InlineData("cx_const_unlit")]
+    [InlineData("cx_const_trans")]
+    // csgo_water: RepresentativeTexture bound to the normal map (18010c660), a float attribute literal of 4 floats.
+    [InlineData("cx_water")]
+    // .mks sprite sheets (RcSheet, map ledger 418; RC 11-27): two sequences, loop and clamp; frames off the 16-pixel
+    // pad packed in two rows with three levels of 128x64; flat mid-tone colours (the sheet frame's SrgbToLinear).
+    [InlineData("cx_sheet")]
+    [InlineData("cx_sheet2")]
+    [InlineData("cx_sheet3")]
     public void Vmat_WithChildren_CompilesToResourceCompilersFiles(string name)
     {
         if (Compile(name, children: true) is not { } result) { CS2Fixtures.Skip("shaders_pc_dir.vpk"); return; }
@@ -146,7 +174,7 @@ public class MaterialCompilerTests
         {
             var vmat = VmatSource.Parse(File.ReadAllBytes(vmatFile), vmatFile);
             var textures = MaterialTextures.Resolve(Program(vmat.Shader, "features"), Program(vmat.Shader, "ps"), vmat.ByName,
-                path => Find(path) is not null);
+                path => Find(path) is not null, "materials/s2cmat/" + Path.GetFileName(vmatFile));
             foreach (var g in textures.Where(t => t.Generated is not null).Select(t => t.Generated!))
             {
                 var name = Path.GetFileName(g.ChildPath);

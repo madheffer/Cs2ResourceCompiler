@@ -84,6 +84,11 @@ internal static class DmxModelMeshes
                     ?? throw new InvalidDataException($"DmeMesh '{mesh.Name}' has no base state named bind.");
         if (mesh.GetElements("deltaStates").Any())
             throw new NotSupportedException($"DmeMesh '{mesh.Name}' has delta states (morphs); not ported yet.");
+        // DmeMeshToCMesh (rc 0923 180d47b90) reads these DmeMesh attributes into the CMesh (NoCollapse and the rest by
+        // name through the element's attribute lookup); their effects are not ported, so a mesh that has one is refused.
+        if (new[] { "NoCollapse", "PackToSharedVB", "UseBaseVertex", "MeshID", "UseTintColor", "TintColor", "CollisionType" }
+                .FirstOrDefault(mesh.Attributes.ContainsKey) is { } attribute)
+            throw new NotSupportedException($"DmeMesh '{mesh.Name}' has {attribute} (read by DmeMeshToCMesh 180d47b90); not ported yet.");
         if (state.GetValue<int>("jointCount") is > 0)
             throw new NotSupportedException($"DmeMesh '{mesh.Name}' is skinned; skinned meshes are not ported yet.");
         var fields = new List<Field>();

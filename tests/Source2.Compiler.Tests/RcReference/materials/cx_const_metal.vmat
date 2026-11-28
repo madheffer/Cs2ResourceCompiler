@@ -1,0 +1,10 @@
+// THIS FILE IS AUTO-GENERATED
+
+Layer0
+{
+	shader "csgo_complex.vfx"
+
+	TextureColor "materials/s2cmat/color.png"
+	TextureMetalness "[0.000000 0.000000 0.000000]"
+	TextureRoughness "[0.350000 0.350000 0.350000]"
+}

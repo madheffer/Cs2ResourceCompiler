@@ -288,7 +288,6 @@ public static class WorldNodeModelTrees
             min = Vector3.Min(min, so.Min);
             max = Vector3.Max(max, so.Max);
         }
-        var size = model.SceneObjects.Count == 0 ? Vector3.Zero : max - min;
         var triangles = model.SceneObjects.Sum(so => so.Draws.Sum(d => d.IndexCount / 3));
         // One count per draw set: the first vertex buffer its draws read (a
         // second stream over the same vertices does not add to it).
@@ -296,12 +295,33 @@ public static class WorldNodeModelTrees
             .Select(k => model.SceneObjects.SelectMany(so => so.Draws).FirstOrDefault(d => d.IndexBufferHandle == k))
             .Where(d => d != null && d.VertexBufferHandles.Count > 0)
             .Sum(d => model.VertexBuffers[d!.VertexBufferHandles[0]].Count);
+        // Where Valve's values come from (rc 0923, read 2026-11-26, ledger 411). CompilePhysics (18032e3e0) counts the
+        // ModelDoc's material groups (+0x148), animgraph2 refs (+0x168), NmSkeleton refs (+0x180), bodygroups (+0x450),
+        // skeleton bones (+0x198) and physics joints, and writes whether it has embedded animation (+0x3f8): a node
+        // model's ModelDoc is WRB_MeshesToModelDoc's RenderMeshList + LODGroupList only, so each is 0. model_is_modeldoc
+        // is its constant 1. model_bone_weight_count is the CRenderMesh's +0x128 (1802f69f0, written when above 0):
+        // CRenderMesh's constructor (181752b00) sets 4, and only AddRaytracingProxyMeshForDrawCalls (1802efc30,
+        // gameinfo-gated off in CS2) writes it again. model_archetype_id / model_primary_associated_entity read the
+        // root's archetype and associated entity, which MeshesToModelDoc leaves empty.
         var user = KVObject.Collection();
-        user.Add("bounds_longest", new KVObject((double)MathF.Max(size.X, MathF.Max(size.Y, size.Z))));
-        user.Add("bounds_x", new KVObject((double)size.X));
-        user.Add("bounds_y", new KVObject((double)size.Y));
-        user.Add("bounds_z", new KVObject((double)size.Z));
-        user.Add("compile_warnings", I32(model.CompileWarnings));
+        // CompileMeshes (18031def0, 1803206fc..): the bounds of the compiled meshes, written only when the box is not
+        // empty (min <= max on every axis); bounds_longest is the largest |extent|, each later axis taken on a tie.
+        if (min.X <= max.X && min.Y <= max.Y && min.Z <= max.Z)
+        {
+            var (x, y, z) = (max.X - min.X, max.Y - min.Y, max.Z - min.Z);
+            var longest = MathF.Abs(x);
+            if (longest <= MathF.Abs(y))
+                longest = MathF.Abs(y);
+            if (longest <= MathF.Abs(z))
+                longest = MathF.Abs(z);
+            user.Add("bounds_longest", new KVObject((double)longest));
+            user.Add("bounds_x", new KVObject((double)x));
+            user.Add("bounds_y", new KVObject((double)y));
+            user.Add("bounds_z", new KVObject((double)z));
+        }
+        // CompileMeshes also warns for a compiled mesh of fewer than 3 vertices (+0x20) or no triangles (+0x24)
+        // ("Compiled mesh contains no geometry"), which sets compile_warnings as a missing material does.
+        user.Add("compile_warnings", I32(model.CompileWarnings != 0 || vertices < 3 || triangles == 0 ? 1 : 0));
         user.Add("generate_meshlets", I32(model.Aggregate ? 1 : 0));
         user.Add("IsChildResource", I32(1));
         user.Add("model_animgraph2ref_count", I32(0));
@@ -311,9 +331,15 @@ public static class WorldNodeModelTrees
         user.Add("model_bone_weight_count", I32(4));
         user.Add("model_has_embedded_animation", I32(0));
         user.Add("model_is_modeldoc", I32(1));
-        user.Add("model_lod0_triangle_count", I32(triangles));
-        user.Add("model_lod0_vertex_count", I32(vertices));
-        user.Add("model_lod_count", I32(0));
+        // 18032e3e0 counts LOD 0 over the draw sets whose mesh mask (+0x28) has bit 0; the totals over all of them.
+        var lod0 = model.Lods is not { } l0 || (l0.Mask & 1) != 0;
+        user.Add("model_lod0_triangle_count", I32(lod0 ? triangles : 0));
+        user.Add("model_lod0_vertex_count", I32(lod0 ? vertices : 0));
+        // 18032cbe0: model_lod%d_switch_threshold for every LOD group but the first; model_lod_count (+0x44c).
+        var distances = model.Lods?.SwitchDistances ?? [];
+        for (var i = 1; i < distances.Count; i++)
+            user.Add($"model_lod{i}_switch_threshold", new KVObject((double)distances[i]));
+        user.Add("model_lod_count", I32(distances.Count));
         user.Add("model_materialgroup_count", I32(0));
         user.Add("model_nmskeletonref_count", I32(0));
         user.Add("model_primary_associated_entity", new KVObject(""));
@@ -328,7 +354,11 @@ public static class WorldNodeModelTrees
         return root;
     }
 
-    /// <summary>The model data (DATA): a named model with one mesh group and nothing else.</summary>
+    /// <summary>
+    /// The model data (DATA): a named model with one mesh group and nothing else. CompilePhysics (18032e3e0) writes it
+    /// through the KV3 transfer serializer 1803331f0 from the model it assembled; a node model's document holds none
+    /// of the parts that fill the other fields (ledger 411's skips).
+    /// </summary>
     public static KVObject Data(WorldNodeModel model)
     {
         var root = KVObject.Collection();
@@ -351,10 +381,12 @@ public static class WorldNodeModelTrees
         meshMasks.Add(new KVObject(ulong.MaxValue));
         root.Add("m_refMeshGroupMasks", meshMasks);
         root.Add("m_refPhysGroupMasks", KVObject.Array());
+        // One mesh: in every LOD (255), or in the LOD groups WRB_MeshesToModelDoc put its mesh set in (Lods).
         var lodMasks = KVObject.Array();
-        lodMasks.Add(new KVObject(255u));
+        lodMasks.Add(new KVObject(model.Lods is { } lods ? (uint)lods.Mask : 255u));
         root.Add("m_refLODGroupMasks", lodMasks);
-        foreach (var key in new[] { "m_lodGroupSwitchDistances", "m_refPhysicsData", "m_refPhysicsHitboxData", "m_refAnimGroups",
+        root.Add("m_lodGroupSwitchDistances", Doubles([.. (model.Lods?.SwitchDistances ?? []).Select(d => (double)d)]));
+        foreach (var key in new[] { "m_refPhysicsData", "m_refPhysicsHitboxData", "m_refAnimGroups",
                                     "m_refSequenceGroups", "m_meshGroups", "m_materialGroups" })
             root.Add(key, KVObject.Array());
         root.Add("m_nDefaultMeshGroupMask", new KVObject(ulong.MaxValue));

@@ -112,6 +112,8 @@ internal static class RcFormats
         return o;
     }
 
+    // 180c35750 (RGBA16161616F: R, G, B, A each through 1802ea750, 8 bytes a pixel) and cases 0x21 (RG1616F)
+    // and 0x27 (R16F) inline, the same conversion per channel.
     private static byte[] Halves(float[] px, int n, int channels)
     {
         var o = new byte[n * channels * 2];

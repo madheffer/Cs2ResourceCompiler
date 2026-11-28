@@ -18,6 +18,11 @@ namespace Source2.Compiler.Maps;
 /// (optimizeVertexFetch): every draw of atixref's 1,270 is in that order
 /// (VertexOrderProbe).</item>
 /// </list>
+/// In AddDrawDescriptors (1802ed7f0): meshopt_optimizeVertexCache 1812b9370 (the table version) and
+/// optimizeOverdraw run unless the draw's CMesh +0x150 is set, which only a groom compile does (CompileMesh
+/// 1802f9cc0, compile info +0xa8); a meshlet draw goes through CMeshletBuilder_BuildDraw 180306280 (BuildRange over
+/// the whole draw, its +0x30 sub-ranges being the rigid-bone split's, then optimizeVertexFetchRemap and the buffer
+/// remaps), any other through 180311980 (the same remaps).
 /// </summary>
 public static class NodeDraw
 {
@@ -25,11 +30,17 @@ public static class NodeDraw
     public const int MeshletVertices = 255, MeshletTriangles = 48;
 
     /// <summary>
-    /// The cone weight an aggregate's meshlets are built with: 0.15 when the
-    /// material culls back faces (AllowBackfaceCulling and not DoubleSided),
-    /// else 0.
+    /// The cone weight an aggregate's meshlets are built with: gameinfo ResourceCompiler/MeshCompiler/MeshletConeWeight
+    /// (180301650, GetGameInfoFloat default 0.05; CS2 sets .15) when the material culls back faces (AllowBackfaceCulling
+    /// and not DoubleSided), else 0. The same constructor reads SceneSystem/RenderMeshlets (default false, absent in CS2):
+    /// on is not ported.
     /// </summary>
-    public static float ConeWeight(bool backfaceCulled) => backfaceCulled ? 0.15f : 0f;
+    public static float ConeWeight(bool backfaceCulled)
+    {
+        if (Compiling.GameInfo.Bool("SceneSystem/RenderMeshlets", false))
+            throw new NotSupportedException("gameinfo SceneSystem/RenderMeshlets (180301650 +0xda) is not ported");
+        return backfaceCulled ? Compiling.GameInfo.Float("ResourceCompiler/MeshCompiler/MeshletConeWeight", 0.05f) : 0f;
+    }
 
     /// <summary>
     /// A texcoord stream's vertex format (GROUND_TRUTH 44): R32G32_FLOAT when

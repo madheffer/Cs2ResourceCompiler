@@ -71,19 +71,26 @@ public sealed class MaterialCompiler : IResourceCompiler
         int Feature(int index) => MaterialTextures.FeatureValue(shaders.Features, index, values);
 
         var textures = MaterialTextures.Resolve(shaders.Features, shaders.Pixel, values,
-            path => mounts.Any(m => m.Content.Read(path) is not null));
+            path => mounts.Any(m => m.Content.Read(path) is not null), request.SourcePath);
 
         // Every image the children read, found in the first mount that has it.
         var images = new SortedDictionary<string, (string SearchPath, byte[] Bytes)>(StringComparer.Ordinal);
+        // A [r g b a] input is no file (CreateFramesFromColor, 180139e90).
         foreach (var input in textures.Where(t => t.Generated is not null).SelectMany(t => t.Generated!.Inputs))
-            if (!images.ContainsKey(input.FileName))
+            if (!input.FileName.StartsWith('[') && !images.ContainsKey(input.FileName))
                 images[input.FileName] = Find(mounts, input.FileName)
                     ?? throw new InvalidOperationException($"{input.FileName} (for {request.SourcePath}) was not found in any content mount.");
 
         var searchable = Searchable(shaders, textures, images, Feature, values, vmat.Attributes);
+        // 18010f480 reads the combo's MaterialLayerCount attribute (literal or expression) and, for each layer, resolves
+        // MaterialLayerReference_%i through 181f14cc0 (layer materials loaded and merged): not ported.
+        if (searchable.Children.FirstOrDefault(c => c.Key.Equals("MaterialLayerCount", StringComparison.OrdinalIgnoreCase)).Value is { } layers
+            && (double)layers > 0)
+            throw new NotSupportedException($"{request.SourcePath}: {shaders.Name} has MaterialLayerCount {layers}; material layer references (181f14cc0) are not ported");
         // 18010c660 adds RepresentativeTextureWidth/Height to DATA when it meets the attribute
         // named RepresentativeTexture (csgo_weapon has none: cx_weapon's m_intAttributes is empty).
-        var data = BuildData(request.SourcePath, vmat, shaders, textures, images, searchable.ContainsKey("RepresentativeTexture"));
+        var data = BuildData(request.SourcePath, vmat, shaders, textures, images,
+            searchable.ContainsKey("RepresentativeTexture") ? (string)searchable["RepresentativeTexture"]! : null);
         var red2 = BuildRed2(request, settings, shaders, textures, images, mounts, searchable, vmat.Attributes);
 
         var container = new CompiledResource(new ResourceFile { Version = Source2ContainerAuthor.MaterialResourceVersion });
@@ -109,7 +116,7 @@ public sealed class MaterialCompiler : IResourceCompiler
 
     private static KVObject BuildData(string materialPath, VmatSource vmat, ShaderSet shaders,
         IReadOnlyList<MaterialTexture> textures, IReadOnlyDictionary<string, (string SearchPath, byte[] Bytes)> images,
-        bool representative)
+        string? representative)
     {
         // Params as the .vmat sets them, typed as RC types them (VmatSource: tier0 gives each KV1
         // value a KV3 type from its text, 18010f480 files ints, doubles and '['-strings), so RC
@@ -159,9 +166,8 @@ public sealed class MaterialCompiler : IResourceCompiler
                     break;
             }
         }
-        if (representative)
+        if (representative is not null && RepresentativeSize(textures, images, vmat.ByName, representative) is var (w, h))
         {
-            var (w, h) = RepresentativeSize(textures, images);
             intAttributes.Add(("RepresentativeTextureHeight", h));
             intAttributes.Add(("RepresentativeTextureWidth", w));
         }
@@ -186,15 +192,28 @@ public sealed class MaterialCompiler : IResourceCompiler
     }
 
     // The colour texture's first input image size; a .vtex named directly reads as 1x1 (cx_vtex).
-    private static (int W, int H) RepresentativeSize(IReadOnlyList<MaterialTexture> textures,
-        IReadOnlyDictionary<string, (string SearchPath, byte[] Bytes)> images)
+    // 18010c660: the RepresentativeTexture attribute's texture, its first input, and the material's own value for that
+    // input (181eaed10 by name, "" when the material does not set it): none, no size at all; set, 18010c400's size,
+    // 1x1 for a [r g b a] constant and for a .mks or .vtex name (dkr_remix cable's [0 0 0 1] colour, RC), else the
+    // image header, whose failure fails the compile.
+    // The texture is the one the attribute is bound to (its resource path, as Searchable wrote it): csgo_water's normal
+    // map (cx_water, RC 11-26), csgo_complex's colour.
+    private static (int W, int H)? RepresentativeSize(IReadOnlyList<MaterialTexture> textures,
+        IReadOnlyDictionary<string, (string SearchPath, byte[] Bytes)> images, IReadOnlyDictionary<string, string> values,
+        string resourcePath)
     {
-        var color = textures.FirstOrDefault(t => t.Name == "g_tColor")
-            ?? throw new InvalidOperationException("The material has no g_tColor; its representative texture is not measured.");
-        if (color.Generated is null)
+        var texture = textures.FirstOrDefault(t => t.ResourcePath == resourcePath)
+            ?? throw new InvalidOperationException($"RepresentativeTexture {resourcePath} is none of the material's textures.");
+        if (texture.Generated is null)
             return (1, 1);
-        // Read the way the children read their images, TGA included (a shader's default colour).
-        var file = color.Generated.Inputs[0].FileName;
+        var input = texture.Generated.Inputs[0];
+        if (!values.TryGetValue(input.Variable, out var given) || given.Length == 0)
+            return null;
+        if (given[0] == '[' || Path.GetExtension(given).TrimStart('.') is var ext
+            && (ext.Equals("mks", StringComparison.OrdinalIgnoreCase) || ext.Equals("vtex", StringComparison.OrdinalIgnoreCase)))
+            return (1, 1);
+        // Read the way the children read their images, TGA included.
+        var file = input.FileName;
         var (_, w, h) = VtexCompiler.DecodeRgba(images[file].Bytes, file);
         return (w, h);
     }
@@ -247,17 +266,29 @@ public sealed class MaterialCompiler : IResourceCompiler
         // Input dependencies: the .vmat, each image and each image's optional .txt (recorded in
         // the first mount when absent), by path.
         var inputs = new List<EditInfo.Input> { EditInfo.Input.Read(request.SourcePath, request.SearchPath, request.Source) };
+        var sheets = false;
         foreach (var (path, (searchPath, bytes)) in images)
         {
             inputs.Add(EditInfo.Input.Read(path, searchPath, bytes));
             inputs.Add(SettingsInput(mounts, path, request.SearchPath));
+            // A sheet's frame images, without a .txt (Valve's sheet_probe_1127; RcSheet).
+            if (path.EndsWith(".mks", StringComparison.OrdinalIgnoreCase))
+            {
+                sheets = true;
+                var folder = path.Contains('/') ? path[..(path.LastIndexOf('/') + 1)] : "";
+                foreach (var frame in RcTexture.RcSheet.FrameImages(System.Text.Encoding.UTF8.GetString(bytes), path))
+                    if (Find(mounts, folder + frame) is { } found)
+                        inputs.Add(EditInfo.Input.Read(folder + frame, found.SearchPath, found.Bytes));
+            }
         }
         root.Add("m_InputDependencies", EditInfo.Inputs(EditInfo.ByPath(inputs)));
         root.Add("m_AdditionalInputDependencies", KVObject.Array());
 
         var args = new List<EditInfo.Argument>();
-        if (images.Count > 0 || textures.Any(t => t.Generated is null))
-            args.AddRange(EditInfo.TextureArguments(images.Keys));
+        // The texture compiler's arguments come with any texture; lightmapMaxResolution only once an image file is read
+        // (18013a2e0): a material of [r g b a] children only has the rest (mako white.vmat, RC).
+        if (textures.Count > 0)
+            args.AddRange(EditInfo.TextureArguments(images.Keys, readsImage: images.Count > 0 || textures.Any(t => t.Generated is null)));
         // A .vtex the material names directly is an image argument only (cx_vtex).
         foreach (var path in textures.Where(t => t.Generated is null).Select(t => t.ResourcePath).Distinct())
             args.Add(new(path, "ImageArg"));
@@ -273,6 +304,8 @@ public sealed class MaterialCompiler : IResourceCompiler
         foreach (var g in generated)
             foreach (var dep in RcTextureChannels.Deps(g))
                 Special(dep);
+        if (sheets)
+            Special(new("Texture Compiler Version GenerateSheetData", "CompileTexture", 5));
         var recorded = settings.RecordedShaderPackage
             ?? settings.ShaderPackage.Replace("_dir.vpk", ".vpk", StringComparison.OrdinalIgnoreCase).Replace('/', '\\');
         Special(new($"vpk:{recorded}/{shaders.Name}", "CompileMaterial", shaders.Features.Version));
@@ -351,13 +384,28 @@ public sealed class MaterialCompiler : IResourceCompiler
         }
 
         // The combo of every mode the shader runs itself (no fallback): the default one, and the
-        // ones a mode fixes (unlit's Depth mode, S_MODE_DEPTH 1, adds DepthPassBatchID). Which
-        // mode wins when two disagree on a value is not measured; the first one seen does here.
+        // ones a mode fixes (unlit's Depth mode, S_MODE_DEPTH 1, adds DepthPassBatchID).
         // RC gathers the combo's attributes in 181fa2f30, walking every static combo the feature
         // combo leaves free; 181faa3b0 first pins the combos of each mode whose name contains
         // "Tool" (strstr, 18274ef4c), so ToolsVis' S_MODE_TOOLS_VIS 1 attributes
-        // (lightmappedgeneric's environmentmapped) never count. That walk over the other free
-        // combos and its rule checks are not ported: this takes each remaining mode's settings.
+        // (lightmappedgeneric's environmentmapped) never count. That walk and its merge (an attribute
+        // whose value or type differs between two shaders or combos is logged, "inconsistent value or
+        // type across multiple shaders of a feature combo") are not ported: this takes each remaining
+        // mode's settings, and CheckFreeCombos refuses a material where that could differ from the walk.
+        // 18010ca50 writes each attribute of the combo: a literal by its type (1 float, 5 int, 9 bool, 0x29 string), one
+        // bound to a variable from the material's value of it (a texture as its resource path), an expression evaluated
+        // (181f85ad0). An int or float bound to a variable has neither literal nor expression here and is refused (Evaluate).
+        KVObject? ValueOf(ShaderProgram program, ShaderAttribute a) => a.Type switch
+        {
+            AttrTexture => a.VariableBinding >= 0
+                ? textures.FirstOrDefault(t => t.Name == program.Variables[a.VariableBinding].Name) is { } t ? new KVObject(t.ResourcePath) : null
+                : null,
+            AttrBool or AttrInt or AttrFloat => Evaluate(a, feature, Param),
+            // A string attribute (type 41: csgo_weapon's MaterialLayerType "csgo_weapon"),
+            // its value as it is (cx_weapon, RC 11-03).
+            AttrString when a.Expression is null && a.Value is { ValueType: KVValueType.String } s => new KVObject((string)s),
+            _ => null,
+        };
         var modeSettings = shaders.Features.Modes
             .Where(m => m.Fallback.Length == 0 && !m.Name.Contains("Tool", StringComparison.Ordinal))
             .Select(m => m.StaticComboSettings)
@@ -369,21 +417,11 @@ public sealed class MaterialCompiler : IResourceCompiler
             foreach (int index in program.AttributesOf(id) ?? [])
             {
                 var a = program.Attributes[index];
-                KVObject? value = a.Type switch
-                {
-                    AttrTexture => a.VariableBinding >= 0
-                        ? textures.FirstOrDefault(t => t.Name == program.Variables[a.VariableBinding].Name) is { } t ? new KVObject(t.ResourcePath) : null
-                        : null,
-                    AttrBool or AttrInt or AttrFloat => Evaluate(a, feature, Param),
-                    // A string attribute (type 41: csgo_weapon's MaterialLayerType "csgo_weapon"),
-                    // its value as it is (cx_weapon, RC 11-03).
-                    AttrString when a.Expression is null && a.Value is { ValueType: KVValueType.String } s => new KVObject((string)s),
-                    _ => null,
-                };
-                if (value is not null)
+                if (ValueOf(program, a) is { } value)
                     entries.TryAdd(a.Name, value);
             }
         }
+        CheckFreeCombos(shaders, feature, entries, ValueOf);
         // 18010f480 decodes the feature combo (181fac660) and hands every feature whose value is
         // not 0 to the searchable data (context vf18), set by the material or not.
         for (int i = 0; i < shaders.Features.StaticCombos.Count; i++)
@@ -395,9 +433,9 @@ public sealed class MaterialCompiler : IResourceCompiler
         }
         entries["IsChildResource"] = new KVObject(0);
         entries["shader"] = new KVObject(shaders.Name);
-        if (entries.ContainsKey("RepresentativeTexture"))
+        if (entries.TryGetValue("RepresentativeTexture", out var representative)
+            && RepresentativeSize(textures, images, values, (string)representative) is var (w, h))
         {
-            var (w, h) = RepresentativeSize(textures, images);
             entries["RepresentativeTextureHeight"] = new KVObject(h);
             entries["RepresentativeTextureWidth"] = new KVObject(w);
         }
@@ -423,11 +461,69 @@ public sealed class MaterialCompiler : IResourceCompiler
         return root;
     }
 
+    // What 181fa2f30's walk would see that the modes' combos do not: every static combo of each program the feature
+    // combo leaves free (a combo not following a feature, and not set by a "Tool" mode, 181faa3b0), at each of its
+    // values, where the program has that combo. Refused: an attribute whose value differs between two of those
+    // combos or programs (the walk's merge is not ported), and one that only a combo outside the modes' carries.
+    private const long FreeComboLimit = 1 << 16;
+
+    private static void CheckFreeCombos(ShaderSet shaders, Func<int, int> feature, IReadOnlyDictionary<string, KVObject> entries,
+        Func<ShaderProgram, ShaderAttribute, KVObject?> valueOf)
+    {
+        var pinned = shaders.Features.Modes
+            .Where(m => m.Name.Contains("Tool", StringComparison.Ordinal))
+            .SelectMany(m => m.StaticComboSettings.Keys)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var seen = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var program in shaders.Programs)
+        {
+            var free = program.StaticCombos.Where(c => c.FeatureIndex < 0 && !pinned.Contains(c.Name)).ToList();
+            long count = 1;
+            foreach (var c in free)
+            {
+                count *= c.Max - c.Min + 1;
+                if (count > FreeComboLimit)
+                    throw new NotSupportedException($"{shaders.Name}: more than {FreeComboLimit} free static combos (181fa2f30's walk) are not checked");
+            }
+            long baseId = 0;
+            foreach (var c in program.StaticCombos.Where(c => !free.Contains(c)))
+                baseId += (long)Math.Clamp(c.FeatureIndex >= 0 ? feature(c.FeatureIndex) : c.Min, c.Min, c.Max) * c.ComboIndexValue;
+            for (long k = 0; k < count; k++)
+            {
+                long id = baseId, rest = k;
+                foreach (var c in free)
+                {
+                    long span = c.Max - c.Min + 1;
+                    id += (c.Min + rest % span) * c.ComboIndexValue;
+                    rest /= span;
+                }
+                foreach (int index in program.AttributesOf(id) ?? [])
+                {
+                    var a = program.Attributes[index];
+                    if (valueOf(program, a) is not { } value)
+                        continue;
+                    var text = $"{value.ValueType}:{value}";
+                    if (seen.TryGetValue(a.Name, out var before) && before != text)
+                        throw new NotSupportedException($"{shaders.Name}: attribute {a.Name} differs between static combos or shaders ({before} vs {text}); 181fa2f30's merge is not ported");
+                    seen[a.Name] = text;
+                    if (!entries.ContainsKey(a.Name))
+                        throw new NotSupportedException($"{shaders.Name}: attribute {a.Name} comes only from a free static combo outside the modes' (181fa2f30's walk is not ported)");
+                }
+            }
+        }
+    }
+
     private static KVObject Evaluate(ShaderAttribute a, Func<int, int> feature, Func<uint, Vector4> param)
     {
         float x;
         if (a.Expression is { } code)
             x = ShaderExpression.Evaluate(code, feature, param).X;
+        // A float attribute's literal is the record's 16 bytes at +0x38 (181fa2f30 compares types 1-4 as two 8-byte
+        // words); 18010ca50 writes type 1 from its first 4, the first float (csgo_water's LightSim_Opacity_A [1 0 0 0]).
+        else if (a.Value is { IsArray: true } array && a.Type == AttrFloat && array.Values.Any())
+            x = (float)array.Values.First();
+        else if (a.Value is { IsArray: true } other)
+            throw new NotSupportedException($"Shader attribute {a.Name} (type {a.Type}) holds an array value ({string.Join(" ", other.Values.Select(e => e.ToString()))}); how 18010ca50 reads it is not ported");
         else if (a.Value is { } v)
             x = v.ValueType == KVValueType.Boolean ? ((bool)v ? 1 : 0) : (float)v;
         else

@@ -29,7 +29,8 @@ internal static class EditInfo
     public static IEnumerable<Input> ByPath(IEnumerable<Input> inputs) => Red2Sorted(inputs, d => d.Path);
 
     // The RED2 finalize (rc 18016dd80..18016df5d, 20260923) sorts each list with MSVC std::sort
-    // (18017a780, 18017a9c0, 18017abe0, 18017ae90, 18017b0a0, 18017a5a0) and each searchable table
+    // (18017a780, 18017a9c0, 18017abe0, 18017ae90, 18017b0a0, 18017a5a0; 18017a5a0's partition 18017c290 is
+    // MsvcSort's) and each searchable table
     // by member name (181ebae60 -> 181ea5d30 -> 181ea6ae0); every comparison is tier0's
     // V_stricmp_fast < 0 (the comparators' import calls, 18017caac ... 18017dcc5, 181ea6c0f): A-Z
     // folded to a-z, so '_' sorts before letters and "Abc" beside "abc".
@@ -88,14 +89,17 @@ internal static class EditInfo
     /// its four float switches, <c>maxmipsize</c> at its default 1048576, <c>minmipsize</c>, and each
     /// image as an image and as a blob.
     /// </summary>
-    public static IEnumerable<Argument> TextureArguments(IEnumerable<string> images, uint overrideFingerprint = 0)
+    public static IEnumerable<Argument> TextureArguments(IEnumerable<string> images, uint overrideFingerprint = 0, bool readsImage = true)
     {
         var maxMip = BitConverter.SingleToUInt32Bits(1048576f);
         yield return OverrideInputData(overrideFingerprint);
         yield return new("fast", "FloatArg");
         yield return new("final", "FloatArg");
         yield return new("hueShiftFixup", "FloatArg");
-        yield return new("lightmapMaxResolution", "FloatArg");
+        // CTextureObject::ReadFromFile (18013a2e0) asks for it per image file read; a texture of [r g b a]
+        // constants only never does (dkr_remix vines01_vmat_g_tmetalness, RC).
+        if (readsImage)
+            yield return new("lightmapMaxResolution", "FloatArg");
         yield return new("maxmipsize", "FloatArg", maxMip, maxMip);
         yield return new("minmipsize", "FloatArg");
         foreach (var image in images)

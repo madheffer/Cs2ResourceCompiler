@@ -1,0 +1,7 @@
+sequence 0
+LOOP
+frame cx_sheet_a.png 1
+frame cx_sheet_b.png 2
+sequence 1
+frame cx_sheet_b.png 1
+frame cx_sheet_a.png 3

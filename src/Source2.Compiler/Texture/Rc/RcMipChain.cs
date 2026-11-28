@@ -81,6 +81,88 @@ public static class RcMipChain
         return new Level(width, height, top);
     }
 
+    /// <summary>
+    /// An input named <c>[r g b a]</c>: <c>CTextureObject::CreateFramesFromColor</c> (rc 0923 180139e90, reached from
+    /// ReadFromFile 18013a2e0 when the name starts with <c>[</c>). One 1x1 frame of four floats, all 0 first (an alpha
+    /// the text leaves out stays 0); after the <c>[</c>, spaces and tabs are skipped, <c>]</c> ends it, and each element
+    /// is <c>strtof</c>, divided by 255f unless the text holds a <c>.</c> anywhere, then <c>maxss</c> 0 and <c>minss</c> 1;
+    /// four elements end it too. The frame then gets its input's colour space (180c3bc80): sRGB runs red, green and
+    /// blue through SrgbToLinear (18126a710), linear leaves them.
+    /// </summary>
+    public static Level Constant(string text, bool srgb)
+    {
+        var rgba = new float[4];
+        bool floats = text.Contains('.');
+        int i = 1, n = 0;
+        while (n < 4)
+        {
+            while (i < text.Length && (text[i] == ' ' || text[i] == (char)9))
+                i++;
+            if (i >= text.Length || text[i] == ']')
+                break;
+            int end = StrtofPrefix(text, i);
+            if (end == i)
+                throw new InvalidDataException($"Cannot parse element {n} of the colour {text} (CreateFramesFromColor)");
+            float v = float.Parse(text.AsSpan(i, end - i), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
+            if (!floats)
+                v /= 255f;
+            v = v > 0f ? v : 0f;          // maxss x, 0: 0 for a NaN too
+            v = v < 1f ? v : 1f;          // minss x, 1
+            rgba[n++] = v;
+            i = end;
+        }
+        if (srgb)
+            for (int c = 0; c < 3; c++)
+                rgba[c] = SrgbToLinear(rgba[c]);
+        return new Level(1, 1, rgba);
+    }
+
+    // The decimal forms strtof reads (sign, digits, one '.', an exponent with digits); its hex, inf and nan forms are
+    // refused rather than read some other way.
+    private static int StrtofPrefix(string s, int start)
+    {
+        int i = start;
+        if (i < s.Length && (s[i] == '+' || s[i] == '-'))
+            i++;
+        int digits = 0;
+        while (i < s.Length && char.IsAsciiDigit(s[i])) { i++; digits++; }
+        if (i < s.Length && s[i] == '.')
+        {
+            i++;
+            while (i < s.Length && char.IsAsciiDigit(s[i])) { i++; digits++; }
+        }
+        if (digits == 0)
+        {
+            if (i < s.Length && char.IsAsciiLetter(s[i]))
+                throw new NotSupportedException($"strtof's hex, inf and nan forms ({s}) are not read here");
+            return start;
+        }
+        if (i < s.Length && char.ToLowerInvariant(s[i]) == 'x')
+            throw new NotSupportedException($"strtof's hex form ({s}) is not read here");
+        if (i < s.Length && (s[i] == 'e' || s[i] == 'E'))
+        {
+            int j = i + 1;
+            if (j < s.Length && (s[j] == '+' || s[j] == '-'))
+                j++;
+            int k = j;
+            while (k < s.Length && char.IsAsciiDigit(s[k]))
+                k++;
+            if (k > j)
+                i = k;
+        }
+        return i;
+    }
+
+    /// <summary>SrgbToLinear (rc 0923 18126a710): clamped to [0, 1]; <c>x / 12.92f</c> up to 0.04045f, else
+    /// <c>powf((x + 0.055f) / 1.055f, 2.4f)</c> (the CRT's powf, as MathF.Pow calls it).</summary>
+    public static float SrgbToLinear(float x)
+    {
+        float v = 0f > x ? 0f : 1f < x ? 1f : x;   // comiss 0, x; minss 1, x (a NaN stays)
+        if (v <= 0.04045f)
+            return v / 12.92f;
+        return MathF.Pow((v + 0.055f) / 1.055f, 2.4f);
+    }
+
     /// <summary>The chain from a loaded level down to 1x1.</summary>
     public static List<Level> Chain(Level top)
     {

@@ -208,6 +208,10 @@ public static class RcNormalMaps
     /// </summary>
     public static List<RcMipChain.Level> HemiOctAnisoRoughness(RcMipChain.Level normal, RcMipChain.Level? roughness)
     {
+        // gameinfo ResourceCompiler/TextureCompiler/MinRoughness clamps R and B; CS2's gameinfo has none, and a set one
+        // is not ported.
+        if (Compiling.GameInfo.Value("ResourceCompiler/TextureCompiler/MinRoughness") is { } minRoughness)
+            throw new NotSupportedException($"gameinfo TextureCompiler/MinRoughness {minRoughness} is not ported");
         int w = normal.Width, h = normal.Height;
         if ((w & (w - 1)) != 0 || (h & (h - 1)) != 0)
             throw new InvalidOperationException($"RC cannot filter a non-power-of-two normal map ({w}x{h}).");

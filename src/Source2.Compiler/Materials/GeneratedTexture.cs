@@ -9,7 +9,11 @@ namespace Source2.Compiler.Materials;
 /// <param name="FileExt">The shader's file ending for the input (<c>color</c>, <c>rough</c>).</param>
 /// <param name="MinBitsPerChannel">The shader's minimum precision.</param>
 /// <param name="ImageProcessor">The input processing command (<c>NormalizeNormals</c>), or empty.</param>
-public sealed record GeneratedTextureInput(string FileName, bool Srgb, string FileExt, int MinBitsPerChannel, string ImageProcessor);
+public sealed record GeneratedTextureInput(string FileName, bool Srgb, string FileExt, int MinBitsPerChannel, string ImageProcessor)
+{
+    /// <summary>The shader's input variable (<c>TextureColor</c>), whose material value this is.</summary>
+    public string Variable { get; init; } = "";
+}
 
 /// <summary>One output channel group of a generated texture.</summary>
 /// <param name="SrcChannels">Source channels, as letters (<c>rgb</c>).</param>
@@ -32,6 +36,10 @@ public sealed record GeneratedTexture(IReadOnlyList<GeneratedTextureInput> Input
     /// <summary>The output variable's <c>m_nMaxRes</c>, the generated .vtex's
     /// <c>m_nOutputMaxDimension</c>; 0 for none.</summary>
     public int OutputMaxDimension { get; init; }
+
+    /// <summary>The material's path, <c>_</c> and the output variable (<c>materials/x/vines01.vmat_g_tMetalness</c>):
+    /// the name of a child whose inputs are all <c>[r g b a]</c> constants (<see cref="NamedInput"/>).</summary>
+    public string? MaterialVariable { get; init; }
 
     /// <summary>The seed of the logical CRC's MurmurHash2 (181e91070).</summary>
     public const uint LogicalCrcSeed = 0x24871466;
@@ -84,13 +92,13 @@ public sealed record GeneratedTexture(IReadOnlyList<GeneratedTextureInput> Input
         return b.ToString();
     }
 
-    /// <summary>MurmurHash2 of <see cref="LogicalText"/>: the child's name and its
+    /// <summary>MurmurHash2 of <see cref="LogicalText"/> (181e8e820 prints the version line, the rest, and hashes): the child's name and its
     /// <c>___OverrideInputData___</c> fingerprint.</summary>
     public uint LogicalCrc => MurmurHash2.Hash32(Encoding.UTF8.GetBytes(LogicalText()), LogicalCrcSeed);
 
     /// <summary>The child resource path: the input it is named after (<see cref="NamedInput"/>)
-    /// with its <c>.</c> as <c>_</c>, the CRC in lowercase hex, then <c>.vtex</c>
-    /// (<c>'%s_%x.%s'</c>).</summary>
+    /// with its <c>.</c> as <c>_</c>, lowercased (180159680 ends with ToLowerFast), the CRC in lowercase hex, then
+    /// <c>.vtex</c> (<c>'%s_%x.%s'</c>).</summary>
     public string ChildPath
     {
         get
@@ -98,7 +106,7 @@ public sealed record GeneratedTexture(IReadOnlyList<GeneratedTextureInput> Input
             var first = NamedInput();
             int dot = first.LastIndexOf('.');
             var stem = dot > first.LastIndexOf('/') ? first[..dot] + "_" + first[(dot + 1)..] : first;
-            return $"{stem}_{LogicalCrc:x}.vtex";
+            return $"{AsciiLower(stem)}_{LogicalCrc:x}.vtex";
         }
     }
 
@@ -109,7 +117,8 @@ public sealed record GeneratedTexture(IReadOnlyList<GeneratedTextureInput> Input
     /// holds <c>materials/default/</c> or <c>materials\default\</c>, V_stristr_fast) any input
     /// that is not one replaces it; a <c>[</c> constant gives way to a later input that is
     /// neither; any other pick ends the walk. A constant left at the end names the child after
-    /// the material and the output variable, which is not ported (constant inputs are not).
+    /// the material and the output variable (<see cref="MaterialVariable"/>; dkr_remix vines01's
+    /// vines01_vmat_g_tmetalness_b7e45cfc, RC).
     /// </summary>
     internal string NamedInput()
     {
@@ -134,7 +143,7 @@ public sealed record GeneratedTexture(IReadOnlyList<GeneratedTextureInput> Input
                 break;
         }
         if (pick.StartsWith('['))
-            throw new InvalidOperationException($"A child texture made of constant inputs only ({pick}) is named after its material; not ported.");
+            return MaterialVariable ?? throw new InvalidOperationException($"A child texture made of constant inputs only ({pick}) is named after its material, which is not given.");
         return pick;
     }
 

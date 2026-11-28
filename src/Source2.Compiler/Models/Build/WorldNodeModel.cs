@@ -28,6 +28,19 @@ public sealed record WorldNodeModel(
     /// </summary>
     public IReadOnlyList<VertexBuffer> ToolsBuffers { get; init; } = [];
 
+    /// <summary>
+    /// The model's LOD groups, when its meshes came from a prop loaded with every LOD whose model has switch
+    /// distances (WRB_MeshesToModelDoc, rc 0923 1801fee20: the first CMesh's +0x40 count is one or more), else null
+    /// (one mesh in every LOD: m_refLODGroupMasks 255, no switch distances, model_lod_count 0).
+    /// </summary>
+    public LodGroups? Lods { get; init; }
+
+    /// <summary>
+    /// <paramref name="Mask"/> is the one mesh set's m_refLODGroupMasks entry, <paramref name="SwitchDistances"/>
+    /// m_lodGroupSwitchDistances (one per LOD group; RED2 model_lod_count is their count).
+    /// </summary>
+    public sealed record LodGroups(byte Mask, IReadOnlyList<float> SwitchDistances);
+
     /// <summary>A vertex buffer: element count and size, meshopt or raw, its layout.</summary>
     public sealed record VertexBuffer(int Count, int Stride, bool Meshopt, IReadOnlyList<LayoutField> Layout)
     {

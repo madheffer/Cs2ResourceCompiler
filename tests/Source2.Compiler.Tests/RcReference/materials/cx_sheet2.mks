@@ -1,0 +1,14 @@
+sequence 0
+loop
+frame cx_sheet2_a.png 1
+frame cx_sheet2_b.png 0.5
+sequence 1
+clamp
+frame cx_sheet2_tile0.png 1
+frame cx_sheet2_tile1.png 2
+frame cx_sheet2_tile2.png 3
+frame cx_sheet2_tile3.png 4
+frame cx_sheet2_tile4.png 5
+frame cx_sheet2_tile5.png 6
+sequence 2
+frame cx_sheet2_b.png 2

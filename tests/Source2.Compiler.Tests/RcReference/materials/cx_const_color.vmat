@@ -1,0 +1,9 @@
+// THIS FILE IS AUTO-GENERATED
+
+Layer0
+{
+	shader "csgo_complex.vfx"
+
+	TextureColor "[0.580392 0.564706 0.568627 1.000000]"
+	TextureNormal "[0.500000 0.500000 1.000000]"
+}

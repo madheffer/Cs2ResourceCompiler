@@ -40,8 +40,9 @@ public static class MaterialTextures
     /// <param name="pixel">The shader's pixel program.</param>
     /// <param name="parameters">The material's values by name (<c>TextureColor</c>, <c>F_TRANSLUCENT</c>).</param>
     /// <param name="contentExists">Whether a content path exists, for the shader's default images.</param>
+    /// <param name="materialPath">The material's own path, which names a child made of constants only.</param>
     public static IReadOnlyList<MaterialTexture> Resolve(ShaderProgram features, ShaderProgram pixel,
-        IReadOnlyDictionary<string, string> parameters, Func<string, bool> contentExists)
+        IReadOnlyDictionary<string, string> parameters, Func<string, bool> contentExists, string? materialPath = null)
     {
         long id = pixel.StaticComboId(index => FeatureValue(features, index, parameters));
         var used = pixel.VariablesOf(id)
@@ -53,7 +54,7 @@ public static class MaterialTextures
             var variable = pixel.Variables[index];
             if (!variable.IsMaterialTexture || variable.OutputTextureFormat == uint.MaxValue)
                 continue;
-            textures.Add(Build(pixel, variable, parameters, contentExists));
+            textures.Add(Build(pixel, variable, parameters, contentExists, materialPath));
         }
         return textures.OrderBy(t => t.Name, StringComparer.Ordinal).ToList();
     }
@@ -68,7 +69,7 @@ public static class MaterialTextures
     }
 
     private static MaterialTexture Build(ShaderProgram pixel, ShaderVariable output,
-        IReadOnlyDictionary<string, string> parameters, Func<string, bool> contentExists)
+        IReadOnlyDictionary<string, string> parameters, Func<string, bool> contentExists, string? materialPath)
     {
         var inputs = new List<GeneratedTextureInput>();
         var inputVariables = new List<int>();
@@ -99,14 +100,19 @@ public static class MaterialTextures
                 if (input.InputColorSpace is not (0 or 1))
                     throw new InvalidOperationException($"{input.Name}: input colour space {input.InputColorSpace} is not measured.");
                 inputs.Add(new GeneratedTextureInput(file, input.InputColorSpace == 1, input.TextureFileEnding,
-                    input.MinPrecisionBits, input.InputProcessingCommand));
+                    input.MinPrecisionBits, input.InputProcessingCommand) { Variable = input.Name });
             }
             var (src, dst) = Channels(processor.ChannelDesc);
             channels.Add(new GeneratedTextureChannel(src, dst, processor.MipProcessingCommand, processor.OutputColorSpace == 1, refs.ToArray()));
         }
         if (!ImageFormats.TryGetValue(output.OutputTextureFormat, out var format))
             throw new InvalidOperationException($"{output.Name}: image format {output.OutputTextureFormat} is not measured.");
-        var generated = new GeneratedTexture(inputs, format, channels) { OutputMaxDimension = output.MaxRes };
+        var generated = new GeneratedTexture(inputs, format, channels)
+        {
+            OutputMaxDimension = output.MaxRes,
+            // ProcessTexture (18010aa00): the material's path (context vf 0x160), "_", the output variable.
+            MaterialVariable = materialPath is null ? null : materialPath + "_" + output.Name,
+        };
         return new MaterialTexture(output.Name, generated, generated.ChildPath);
     }
 
@@ -116,6 +122,11 @@ public static class MaterialTextures
     {
         if (input.DefaultInputTexture.Length > 0)
             return input.DefaultInputTexture;
+        // 181f165f0 next reads materials/met_configuration.txt (CONTENT): a block named after the file ending with
+        // InitialInputAsTexture 0 turns the default into the variable's "[%f %f %f %f]". CS2 ships none; an addon's is
+        // not read here.
+        if (contentExists("materials/met_configuration.txt"))
+            throw new NotSupportedException("materials/met_configuration.txt (181f165f0's InitialInputAsTexture) is not read here");
         foreach (var ext in DefaultImageExtensions)
         {
             var path = input.TextureFileEnding.Length > 0

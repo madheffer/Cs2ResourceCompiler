@@ -30,10 +30,25 @@ public sealed class VtexCompiler : IResourceCompiler
 
     private const ushort NoLod = 0x8;
     private const uint ExtraFallbackBits = 1, ExtraFillToPowerOfTwo = 3, ExtraCompressedMipSize = 4;
+    private const uint ExtraSheet = 2;
 
-    // gameinfo.gi ResourceCompiler/TextureCompiler: Compression "lz4", CompressMipsOnDisk 1,
-    // CompressMinRatio 95. RC as a console app compiles at encode quality 3, LZ4 HC level 10.
-    private const int CompressMinRatio = 95, Lz4Level = 10;
+    // RC as a console app compiles at encode quality 3, LZ4 HC level 10.
+    private const int Lz4Level = 10;
+
+    /// <summary>
+    /// 180133da0's mip compression settings from gameinfo ResourceCompiler/TextureCompiler: CompressMipsOnDisk
+    /// (GetGameInfoBool, default false) turns it on, Compression (GetGameInfoString, default "") picks zstd for "zstd"
+    /// and LZ4 otherwise, CompressMinRatio (GetGameInfoInt, default 0x5a) is the percentage a mip must shrink below.
+    /// Off and zstd are not ported (refused).
+    /// </summary>
+    internal static int CompressMinRatio()
+    {
+        if (!Compiling.GameInfo.Bool("ResourceCompiler/TextureCompiler/CompressMipsOnDisk", false))
+            throw new NotSupportedException("gameinfo TextureCompiler/CompressMipsOnDisk off (180133da0 stores mips raw) is not ported");
+        if (Compiling.GameInfo.String("ResourceCompiler/TextureCompiler/Compression", "").Equals("zstd", StringComparison.OrdinalIgnoreCase))
+            throw new NotSupportedException("gameinfo TextureCompiler/Compression zstd is not ported");
+        return Compiling.GameInfo.Int("ResourceCompiler/TextureCompiler/CompressMinRatio", 0x5a);
+    }
 
     /// <inheritdoc/>
     public CompileOutput Compile(CompileRequest request, ICollection<CompileDiagnostic> diagnostics)
@@ -143,7 +158,7 @@ public sealed class VtexCompiler : IResourceCompiler
     /// </summary>
     internal static (byte[] Data, byte[][] Stored, bool AnyCompressed) BuildTexture(List<RcMipChain.Level> levels,
         string format, bool srgb, bool noLod, int maxMips, Bc7Vendor vendor, (int Width, int Height)? nominal = null,
-        float[]? reflectivity = null)
+        float[]? reflectivity = null, byte[]? sheet = null)
     {
         int width = levels[0].Width, height = levels[0].Height;
         bool blockCompressed = format != "RGBA8888" && !RcFormats.Handles(format);
@@ -175,6 +190,10 @@ public sealed class VtexCompiler : IResourceCompiler
 
         ushort flags = 0;
         bool pow2 = (width & (width - 1)) == 0 && (height & (height - 1)) == 0;
+        // 180133da0 (line 1143 of its source): an output side that is not a power of two fails the compile unless
+        // gameinfo ResourceCompiler/TextureCompiler/AllowNP2Textures (180132710: KeyValues GetInt, default 0; CS2 1).
+        if (!pow2 && Compiling.GameInfo.Int("ResourceCompiler/TextureCompiler/AllowNP2Textures", 0) == 0)
+            throw new InvalidOperationException($"Error! This game does not have non-power-of-two texture support enabled ({width}x{height})");
         if (noLod || (blockCompressed && !pow2))
             flags |= NoLod;
 
@@ -189,6 +208,7 @@ public sealed class VtexCompiler : IResourceCompiler
         bool mipSizes = Math.Max(outWidth, outHeight) >= 33;
         var stored = new byte[mipData.Length][];
         bool anyCompressed = false;
+        int minRatio = mipSizes ? CompressMinRatio() : 0;
         for (int i = mipData.Length - 1; i >= 0; i--)
         {
             stored[i] = mipData[i];
@@ -197,7 +217,7 @@ public sealed class VtexCompiler : IResourceCompiler
             var raw = mipData[i];
             var packed = new byte[Lz4HcStream.CompressBound(raw.Length)];
             int c = Lz4HcStream.Compress(raw, packed, Lz4Level);
-            bool keepRaw = c == 0 || (long)raw.Length * CompressMinRatio <= (long)c * 100 || raw.Length - 0x8000 <= c;
+            bool keepRaw = c == 0 || (long)raw.Length * minRatio <= (long)c * 100 || raw.Length - 0x8000 <= c;
             if (!keepRaw)
             {
                 stored[i] = packed[..c];
@@ -207,7 +227,8 @@ public sealed class VtexCompiler : IResourceCompiler
 
         reflectivity ??= Average(levels[^1]);
         // FILL_TO_POWER_OF_TWO when the image was resized up: u16 0, the original width and
-        // height, zeros to 128 bytes (default_ao 1x1, cx_tiny 2x2; width before height assumed).
+        // height, zeros to 128 bytes (default_ao 1x1, cx_tiny 2x2). Width first: Valve's reader,
+        // SetTexCoordScaleFromDisplayRect (18010e700), pairs +2 with the header's width (+0x14) and +4 with its height.
         var (fillWidth, fillHeight) = nominal ?? (width, height);
         byte[]? fill = null;
         if (outWidth != fillWidth || outHeight != fillHeight)
@@ -217,7 +238,7 @@ public sealed class VtexCompiler : IResourceCompiler
             BinaryPrimitives.WriteUInt16LittleEndian(fill.AsSpan(4), (ushort)fillHeight);
         }
         var data = BuildData(outWidth, outHeight, FormatCodes.TryGetValue(format, out var code) ? code : RcFormats.VtexCodes[format], mipData.Length, flags, reflectivity, fallback, fill,
-            mipSizes ? stored.Select(x => x.Length).ToArray() : null, anyCompressed ? 1u : 0u);
+            mipSizes ? stored.Select(x => x.Length).ToArray() : null, anyCompressed ? 1u : 0u, sheet);
         return (data, stored, anyCompressed);
     }
 
@@ -262,6 +283,10 @@ public sealed class VtexCompiler : IResourceCompiler
         if (RcFormats.Handles(format))
             return RcFormats.Write(level, format);
         var rgba8 = RcMipChain.WriteRgba8(level, encodeSrgb);
+        // DXT1 / DXT5 / ATI1N / ATI2N: 180c45cf0 cases 0x14-0x19 go to 180c481a0, ATI's compressor (180c48210);
+        // its fallback, the "online" DXT encoder 180c485b0, runs only when ATI's size check or
+        // ATI_TC_ConvertTexture fails, and the texture compile never sets option bit 1, which would pick it
+        // first (180133da0 line 1438: the options word is 0 or 2, | 4 for the BC6H quality switch).
         return format switch
         {
             "RGBA8888" => rgba8,
@@ -300,9 +325,12 @@ public sealed class VtexCompiler : IResourceCompiler
     // DATA: the 40-byte header, the extra-data table, the payloads, then the per-mip sizes that
     // COMPRESSED_MIP_SIZE points at. Offsets in the table count from the field that holds them.
     private static byte[] BuildData(int width, int height, byte format, int mips, ushort flags, float[] reflectivity,
-        byte[] fallback, byte[]? fill, int[]? mipSizes, uint method)
+        byte[] fallback, byte[]? fill, int[]? mipSizes, uint method, byte[]? sheet = null)
     {
         var extras = new List<(uint Type, byte[] Payload)> { (ExtraFallbackBits, fallback) };
+        // A .mks texture's SHEET (type 2, RcSheet) follows the fallback bits (Valve's sheet_probe_1127: 1, 2, 4).
+        if (sheet is not null)
+            extras.Add((ExtraSheet, sheet));
         if (fill is not null)
             extras.Add((ExtraFillToPowerOfTwo, fill));
         if (mipSizes is not null)

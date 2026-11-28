@@ -136,7 +136,7 @@ internal static class RcTextureChannels
     /// <param name="vendor">Whose <c>rsqrtps</c> the normal processor reproduces.</param>
     /// <param name="label">Names the texture in errors.</param>
     internal static Result Build(GeneratedTexture texture, IReadOnlyDictionary<string, (byte[] Rgba, int Width, int Height)> decoded,
-        Bc7Vendor vendor, string label)
+        Bc7Vendor vendor, string label, IReadOnlyDictionary<string, RcMipChain.Level>? frames = null)
     {
         Check(texture, label);
         var cap = BoxCap(texture.Channels[0].MipAlgorithm) ?? int.MaxValue;
@@ -149,8 +149,25 @@ internal static class RcTextureChannels
             var key = (input.FileName, input.Srgb, input.ImageProcessor.ToLowerInvariant());
             if (!loaded.TryGetValue(key, out var level))
             {
-                var d = decoded[input.FileName];
-                level = RcMipChain.Load(d.Rgba, d.Width, d.Height, input.Srgb);
+                // A [r g b a] input is a 1x1 frame of its own (CreateFramesFromColor, 180139e90); an image is decoded.
+                if (input.FileName.StartsWith('['))
+                    level = RcMipChain.Constant(input.FileName, input.Srgb);
+                // A frame handed over as floats (a sheet's atlas, RcSheet): then its input's colour space as a constant's
+                // (180c3bc80: sRGB runs red, green and blue through SrgbToLinear, not the gamma table an image load uses).
+                else if (frames is not null && frames.TryGetValue(input.FileName, out var frame))
+                {
+                    var rgba = (float[])frame.Rgba.Clone();
+                    if (input.Srgb)
+                        for (var i = 0; i < rgba.Length; i++)
+                            if (i % 4 < 3)
+                                rgba[i] = RcMipChain.SrgbToLinear(rgba[i]);
+                    level = new RcMipChain.Level(frame.Width, frame.Height, rgba);
+                }
+                else
+                {
+                    var d = decoded[input.FileName];
+                    level = RcMipChain.Load(d.Rgba, d.Width, d.Height, input.Srgb);
+                }
                 level = key.Item3 switch
                 {
                     "normalizenormals" => RcNormalMaps.NormalizeNormals(level, vendor),

@@ -19,6 +19,14 @@ namespace Source2.Compiler.Meshopt;
 /// RegularizeLight tested, no PreserveFolds or ErrorClamped). Every float
 /// operation keeps the C++ order; collapses are ranked by quadric error and
 /// counting-sorted on the top 12 bits of the error.
+/// <para>
+/// The helpers as rc 0923 compiles them (call order in 1812b39f0, read 11-28): buildPositionRemap 1812b15c0,
+/// classifyVertices 1812b1ad0, rescalePositions 1812b74f0, fillFaceQuadrics 1812b27e0, fillEdgeQuadrics 1812b2250,
+/// pickEdgeCollapses 1812b5810, rankEdgeCollapses 1812b6ec0, sortEdgeCollapses 1812b8220, performEdgeCollapses
+/// 1812b5400, updateQuadrics 1812b8310. The sparse remap (option 2), attribute quadrics (attribute count above 0),
+/// component pruning (option 8) and the internal solve (option 0x20000000) helpers are behind options this port
+/// refuses or never passes.
+/// </para>
 /// </summary>
 public static class MeshoptSimplify
 {

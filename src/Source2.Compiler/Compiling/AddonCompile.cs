@@ -63,7 +63,11 @@ public static class AddonCompile
     /// <param name="dryRun">Compile but write nothing.</param>
     public static IReadOnlyList<SourceResult> Run(string cs2, string addon, IEnumerable<string>? only = null,
                                                   Bc7Vendor vendor = Bc7Vendor.Amd, bool dryRun = false)
-        => Run(Layout.FromInstall(cs2, addon), only, vendor, dryRun);
+    {
+        // The install's gameinfo for every value the compilers read from it (GameInfo).
+        GameInfo.Load(Path.Combine(cs2, "game"));
+        return Run(Layout.FromInstall(cs2, addon), only, vendor, dryRun);
+    }
 
     /// <summary>Compile the sources of <paramref name="layout"/>'s addon; see the other overload.</summary>
     public static IReadOnlyList<SourceResult> Run(Layout layout, IEnumerable<string>? only = null,

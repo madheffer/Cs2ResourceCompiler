@@ -1,0 +1,9 @@
+// THIS FILE IS AUTO-GENERATED
+
+Layer0
+{
+	shader "csgo_unlitgeneric.vfx"
+
+	F_UNLIT 1
+	TextureColor "[1.000000 1.000000 1.000000 1.000000]"
+}

@@ -51,12 +51,19 @@ public sealed class VmatSource
             {
                 // 18010f480: the names are compared with V_stricmp_fast.
                 if (IsNamed(key, "attributes") || IsNamed(key, "DecalAttributes") || IsNamed(key, "SystemAttributes"))
+                {
+                    if (IsNamed(key, "attributes"))
+                        foreach (var (k, v, inner) in table)
+                            if (inner is null)
+                                RefuseReference(v!, path, k);
                     ReadAttributes(table, IsNamed(key, "SystemAttributes"), attributes, path);
+                }
                 else if (IsNamed(key, "ToolAttributes") || IsNamed(key, "dynamicparams"))
                     throw new InvalidOperationException($"{path}: '{key}' is not compiled here yet.");
                 continue;
             }
             Kv1Text.RefuseEscapes(value!, path, key);
+            RefuseReference(value!, path, key);
             if (string.Equals(key, "shader", StringComparison.OrdinalIgnoreCase))
                 shader = value;
             else
@@ -71,6 +78,16 @@ public sealed class VmatSource
     }
 
     private static bool IsNamed(string key, string name) => Io.Tier0Strings.StricmpFast(key, name) == 0;
+
+    // Material_ValidateBlocks (rc 0923 18010f200, first in 18010f480) runs 181f15c80 over the root, dynamicparams and
+    // attributes (not DecalAttributes or SystemAttributes): each direct string member that starts with "ref://"
+    // (_V_StringAfterPrefix) is resolved by 181f15d80 and its value replaced, an unresolved one failing the compile.
+    // Not ported: such a value is refused rather than compiled as the literal string.
+    private static void RefuseReference(string value, string path, string key)
+    {
+        if (value.StartsWith("ref://", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"{path}: '{key}' is a ref:// value (Material_ValidateBlocks 18010f200 resolves it); not compiled here yet.");
+    }
 
     // 18010f480's attribute loop, for each member of the table: an int is an int attribute
     // (18010e280, always tried first); in SystemAttributes that is all, elsewhere an int is a
@@ -350,7 +367,8 @@ internal static class Kv1Text
                 var key = Next() ?? throw Error("the file ends inside a table");
                 if (key.Kind == TokenKind.Close)
                     return members;
-                if (key.Kind != TokenKind.Text)
+                // tier0 1800ce0d0 compares the key's text with "{", "}" and "=" (quoted or not) before taking it.
+                if (key.Kind != TokenKind.Text || key.Text is "{" or "}" or "=")
                     throw Error($"Bad keyname: '{key.Text}'");
                 if (key.Text.Contains('\\'))
                     throw Error($"the key '{key.Text}' has a backslash; tier0's key escapes are not ported");

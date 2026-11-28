@@ -77,7 +77,8 @@ public static class Kv3TextWriter
         foreach (var c in table.Children)
         {
             Indent(s, depth + 1);
-            s.Append(c.Key).Append(" = ");
+            AppendKey(s, c.Key);
+            s.Append(" = ");
             Value(s, c.Value, depth + 1, member: true);
             s.Append(Newline);
         }
@@ -192,6 +193,28 @@ public static class Kv3TextWriter
         Scalar(s, v);
     }
 
+    /// <summary>
+    /// A member name as tier0's key writer (1800d7800) gives it: bare when it is an identifier (180224da0 mode 1:
+    /// '.', ':', A-Z, '_', a-z, a digit after the first character) with none of <c>{}[]=, \t\n'":|;</c> and nothing
+    /// below '!'; otherwise, an empty name too, quoted through the string escaper (1802250b0).
+    /// </summary>
+    private static void AppendKey(StringBuilder s, string key)
+    {
+        static bool Ident(char c, bool first) => c is '.' or ':' or '_' or (>= 'A' and <= 'Z') or (>= 'a' and <= 'z')
+                                                 || (!first && c is >= '0' and <= '9');
+        var bare = key.Length > 0;
+        for (var i = 0; bare && i < key.Length; i++)
+        {
+            var c = key[i];
+            if (!Ident(c, i == 0) || c > 0x7f || c < '!' || "{}[]=, \t\n'\":|;".Contains(c))
+                bare = false;
+        }
+        if (bare)
+            s.Append(key);
+        else
+            s.Append('"').Append(key.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\t", "\\t").Replace("\n", "\\n")).Append('"');
+    }
+
     private static void Scalar(StringBuilder s, KVObject v)
     {
         switch (v.ValueType)
@@ -214,7 +237,10 @@ public static class Kv3TextWriter
             case KVValueType.String:
                 if (v.Flag != KVFlag.None)
                     s.Append(FlagName(v.Flag)).Append(':');
-                s.Append('"').Append(v.ToString(CultureInfo.InvariantCulture).Replace("\\", "\\\\").Replace("\"", "\\\"")).Append('"');
+                // tier0's escaper (1802250b0, double-quoted mode; jump table read 11-28): backslash, quote, tab and
+                // line feed are escaped, every other character (a single quote, a carriage return) is copied.
+                s.Append('"').Append(v.ToString(CultureInfo.InvariantCulture).Replace("\\", "\\\\").Replace("\"", "\\\"")
+                    .Replace("\t", "\\t").Replace("\n", "\\n")).Append('"');
                 break;
             default:
                 throw new NotSupportedException($"KV3 text of a {v.ValueType}");
